@@ -11,9 +11,10 @@ from PySide6.QtCore import QCoreApplication, QEvent
 
 from widgets.auto_captioner import CaptionSettingsForm
 from auto_captioning.settings_group import (LLAMA_GROUPS, QWEN38_GROUPS,
-                                            SettingGroup)
+                                            QWEN4_GROUPS, SettingGroup)
 
 QWEN_ID = 'HauhauCS/Qwen3.8-27B-Uncensored'
+QWEN4_ID = 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO'
 GEMMA_ID = 'llmfan46/gemma-4-31B-it-uncensored-heretic'
 WD_ID = 'SmilingWolf/wd-vit-large-tagger-v3'
 
@@ -114,6 +115,17 @@ def test_all_the_llama_rows_are_visible_for_qwen(make_captioner_form):
         assert owning_form.isRowVisible(field), group
 
 
+def test_all_the_llama_rows_are_visible_for_qwen4(make_captioner_form):
+    # Qwen4 shows the same rows as the Qwen 3.8 (its settings rows are
+    # the llama.cpp ones, even though it runs through the llama-server
+    # backend).
+    form = make_captioner_form()
+    _select(form, QWEN4_ID)
+    for group in LLAMA_GROUPS_IN_FORM:
+        owning_form, field = _row(form, group)
+        assert owning_form.isRowVisible(field), group
+
+
 def test_the_effort_row_is_visible_only_for_qwen(make_captioner_form):
     form = make_captioner_form()
     _select(form, QWEN_ID)
@@ -157,6 +169,15 @@ def test_a_user_set_context_value_is_kept_across_models(
     assert form.n_ctx_spin_box.value() == 16384
 
 
+def test_the_qwen4_context_default_is_8192(make_captioner_form, settings):
+    form = make_captioner_form()
+    _select(form, QWEN4_ID)
+    assert form.n_ctx_spin_box.value() == 8192
+    # Applied without persisting: the default follows the model until
+    # the user sets a value.
+    assert settings.value('llama_n_ctx') is None
+
+
 # --- The GPU-layers bound ------------------------------------------------------
 
 
@@ -175,6 +196,10 @@ def test_the_gpu_layers_maximum_follows_the_selected_model(
     _select(form, GEMMA_ID)
     assert form.gpu_layers_slider.maximum() == 60 + 1
     assert form.gpu_layers_slider.value() == 60 + 1
+    assert form.gpu_layers_slider.setting_value() == -1
+    _select(form, QWEN4_ID)
+    assert form.gpu_layers_slider.maximum() == 40 + 1
+    assert form.gpu_layers_slider.value() == 40 + 1
     assert form.gpu_layers_slider.setting_value() == -1
 
 
@@ -233,12 +258,66 @@ def test_the_thinking_default_is_off(make_captioner_form):
     assert not form.enable_thinking_check_box.isChecked()
 
 
+# --- The per-model reasoning-effort items --------------------------------------
+
+
+def test_the_effort_items_follow_the_selected_model(make_captioner_form):
+    form = make_captioner_form()
+    _select(form, QWEN_ID)
+    combo_box = form.reasoning_effort_combo_box
+    assert [combo_box.itemText(i) for i in range(combo_box.count())] == \
+        ['xhigh', 'medium', 'low']
+    _select(form, QWEN4_ID)
+    # The Qwen 4 template raises on 'medium', so it is not offered.
+    assert [combo_box.itemText(i) for i in range(combo_box.count())] == \
+        ['xhigh', 'high', 'low']
+
+
+def test_a_persisted_effort_invalid_for_the_model_is_not_persisted_away(
+        make_captioner_form, settings):
+    # 'medium' is valid for the Qwen 3.8 but not for Qwen4: selecting
+    # Qwen4 shows the default without persisting it, so the stored value
+    # survives for the model that accepts it.
+    settings.setValue('llama_reasoning_effort', 'medium')
+    form = make_captioner_form()
+    _select(form, QWEN_ID)
+    assert form.reasoning_effort_combo_box.currentText() == 'medium'
+    _select(form, QWEN4_ID)
+    assert form.reasoning_effort_combo_box.currentText() == 'xhigh'
+    assert settings.value('llama_reasoning_effort', type=str) == 'medium'
+    _select(form, QWEN_ID)
+    assert form.reasoning_effort_combo_box.currentText() == 'medium'
+
+
+def test_a_persisted_effort_valid_for_the_model_is_kept(make_captioner_form,
+                                                       settings):
+    settings.setValue('llama_reasoning_effort', 'high')
+    form = make_captioner_form()
+    _select(form, QWEN4_ID)
+    # 'high' is a Qwen 4 value (and not a Qwen 3.8 one).
+    assert form.reasoning_effort_combo_box.currentText() == 'high'
+    assert settings.value('llama_reasoning_effort', type=str) == 'high'
+
+
 # --- get_caption_settings --------------------------------------------------------
 
 
 def test_get_caption_settings_llama_section_defaults(make_captioner_form):
     form = make_captioner_form()
     _select(form, QWEN_ID)
+    assert form.get_caption_settings()['llama_settings'] == {
+        'n_ctx': 8192,
+        'n_gpu_layers': -1,
+        'kv_cache_type': 'Q8_0',
+        'enable_thinking': False,
+        'reasoning_effort': 'xhigh',
+    }
+
+
+def test_get_caption_settings_llama_section_defaults_for_qwen4(
+        make_captioner_form):
+    form = make_captioner_form()
+    _select(form, QWEN4_ID)
     assert form.get_caption_settings()['llama_settings'] == {
         'n_ctx': 8192,
         'n_gpu_layers': -1,
@@ -271,6 +350,9 @@ def test_get_caption_settings_carries_the_llama_section(
 
 def test_the_llama_group_sets_differ_only_by_the_effort_row():
     assert QWEN38_GROUPS == LLAMA_GROUPS | {SettingGroup.REASONING_EFFORT}
+    # Qwen4 shows the same rows as the Qwen 3.8 (different effort values,
+    # same UI rows).
+    assert QWEN4_GROUPS == QWEN38_GROUPS
     assert SettingGroup.ENABLE_THINKING in LLAMA_GROUPS
     for group in (SettingGroup.N_CTX, SettingGroup.GPU_LAYERS,
                   SettingGroup.KV_CACHE_TYPE):

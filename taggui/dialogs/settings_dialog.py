@@ -150,6 +150,17 @@ class SettingsDialog(QDialog):
         models_directory_button.setFixedWidth(
             int(models_directory_button.sizeHint().width() * 1.3))
         models_directory_button.clicked.connect(self.set_models_directory_path)
+        # The llama-server executable for the models that run through it
+        # (Qwen4). Read when a model is loaded, so no restart is needed.
+        self.llama_server_path_line_edit = SettingsLineEdit(
+            key='llama_server_path',
+            default=DEFAULT_SETTINGS['llama_server_path'])
+        self.llama_server_path_line_edit.setMinimumWidth(400)
+        self.llama_server_path_line_edit.setClearButtonEnabled(True)
+        self.llama_server_path_line_edit.setToolTip(
+            'Path to the llama-server executable used by the models that '
+            'run through it (Qwen4). Empty means "llama-server" on your '
+            'PATH. Needs a llama.cpp build from December 2026 or newer.')
         file_types_line_edit = SettingsLineEdit(
             key='image_list_file_formats',
             default=DEFAULT_SETTINGS['image_list_file_formats'])
@@ -287,61 +298,65 @@ class SettingsDialog(QDialog):
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(models_directory_button, 10, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('Max image preview zoom (x)'), 11, 0,
+        grid_layout.addWidget(QLabel('llama-server binary path'), 11, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(max_image_preview_zoom_spin_box, 11, 1,
+        grid_layout.addWidget(self.llama_server_path_line_edit, 11, 1,
+                              Qt.AlignmentFlag.AlignLeft)
+        grid_layout.addWidget(QLabel('Max image preview zoom (x)'), 12, 0,
+                              Qt.AlignmentFlag.AlignRight)
+        grid_layout.addWidget(max_image_preview_zoom_spin_box, 12, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(
-            QLabel('Auto-focus Add Tag box when typing in Images pane'), 12, 0,
+            QLabel('Auto-focus Add Tag box when typing in Images pane'), 13, 0,
             Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(type_to_add_tag_check_box, 12, 1,
+        grid_layout.addWidget(type_to_add_tag_check_box, 13, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(
             QLabel('Group tags & show grid when multiple images are selected'),
-            13, 0, Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(variant_grid_view_check_box, 13, 1,
+            14, 0, Qt.AlignmentFlag.AlignRight)
+        grid_layout.addWidget(variant_grid_view_check_box, 14, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(
-            QLabel('Max grid cells for multi-image preview'), 14, 0,
+            QLabel('Max grid cells for multi-image preview'), 15, 0,
             Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(variant_grid_cell_cap_spin_box, 14, 1,
+        grid_layout.addWidget(variant_grid_cell_cap_spin_box, 15, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('Show grid page/count overlay'), 15, 0,
+        grid_layout.addWidget(QLabel('Show grid page/count overlay'), 16, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(show_grid_overlay_check_box, 15, 1,
+        grid_layout.addWidget(show_grid_overlay_check_box, 16, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(grid_overlay_font_size_label, 16, 0,
+        grid_layout.addWidget(grid_overlay_font_size_label, 17, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(grid_overlay_font_size_spin_box, 16, 1,
+        grid_layout.addWidget(grid_overlay_font_size_spin_box, 17, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(grid_overlay_transparency_label, 17, 0,
+        grid_layout.addWidget(grid_overlay_transparency_label, 18, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(grid_overlay_transparency_spin_box, 17, 1,
+        grid_layout.addWidget(grid_overlay_transparency_spin_box, 18, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(
-            QLabel('Tags and descriptions storage'), 18, 0,
+            QLabel('Tags and descriptions storage'), 19, 0,
             Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(self.storage_backend_combo, 18, 1,
+        grid_layout.addWidget(self.storage_backend_combo, 19, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(QLabel('Database location'), 19, 0,
+        grid_layout.addWidget(QLabel('Database location'), 20, 0,
                               Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(self.database_location_line_edit, 19, 1,
+        grid_layout.addWidget(self.database_location_line_edit, 20, 1,
                               Qt.AlignmentFlag.AlignLeft)
         location_buttons = QHBoxLayout()
         location_buttons.setSpacing(8)
         location_buttons.addWidget(self.database_location_button)
         location_buttons.addWidget(self.database_default_button)
         location_buttons.addStretch()
-        grid_layout.addLayout(location_buttons, 20, 1,
+        grid_layout.addLayout(location_buttons, 21, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(clear_database_button, 21, 1,
+        grid_layout.addWidget(clear_database_button, 22, 1,
                               Qt.AlignmentFlag.AlignLeft)
         grid_layout.addWidget(
-            QLabel('Thumbnail cache max size (MB)'), 22, 0,
+            QLabel('Thumbnail cache max size (MB)'), 23, 0,
             Qt.AlignmentFlag.AlignRight)
-        grid_layout.addWidget(thumbnail_cache_max_size_spin_box, 22, 1,
+        grid_layout.addWidget(thumbnail_cache_max_size_spin_box, 23, 1,
                               Qt.AlignmentFlag.AlignLeft)
-        grid_layout.addWidget(clear_thumbnail_cache_button, 23, 1,
+        grid_layout.addWidget(clear_thumbnail_cache_button, 24, 1,
                               Qt.AlignmentFlag.AlignLeft)
         layout.addLayout(grid_layout)
 

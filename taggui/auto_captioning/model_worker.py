@@ -1,4 +1,5 @@
 # auto_captioning/model_worker.py
+import signal
 import sys
 import traceback
 from pathlib import Path
@@ -20,11 +21,30 @@ class _QueueWriter:
         return False
 
 
+def _handle_sigterm(signum, frame):
+    """SIGTERM becomes a clean exit.
+
+    `ModelSubprocessManager.cancel()` (and a failed polite shutdown)
+    terminates the worker process; backends that own a child process (the
+    llama-server backend) must tear the child down with the worker, so the
+    signal is turned into a `SystemExit`: the `finally` block of
+    `run_worker` runs the model's cleanup and queues the final message.
+    """
+    raise SystemExit(0)
+
+
 def run_worker(request_q, response_q, caption_settings,
                models_directory_path, tag_separator, cancel_event):
     # Redirect output FIRST so model-load logs are captured too.
     sys.stdout = _QueueWriter(response_q)
     sys.stderr = _QueueWriter(response_q)
+    try:
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+    except ValueError:
+        pass  # Not the main thread — best effort.
+    # The model is referenced in the `finally` (child-process cleanup), so
+    # it must exist even when the try block fails before the assignment.
+    model = None
     try:
         from auto_captioning.models_list import get_model_class
         from auto_captioning.worker_context import WorkerContext
@@ -79,4 +99,16 @@ def run_worker(request_q, response_q, caption_settings,
     except Exception:
         response_q.put(('fatal', traceback.format_exc()))
     finally:
+        # Backends that own a child process (the llama-server backend) tear
+        # it down here, so the child never outlives the worker. This runs
+        # for the polite shutdown and for the SIGTERM path (the handler's
+        # SystemExit passes through the `except Exception` and reaches this
+        # block). A worker killed by SIGKILL cannot run it — see AGENTS.md.
+        if model is not None:
+            cleanup = getattr(model, 'cleanup', None)
+            if cleanup is not None:
+                try:
+                    cleanup()
+                except Exception:
+                    pass
         response_q.put(('exiting',))

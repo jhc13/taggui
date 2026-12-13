@@ -8,18 +8,19 @@ from PySide6.QtCore import (QObject, QRunnable, QSettings, QSize, Qt,
 from PySide6.QtGui import (QFontMetrics, QIcon, QMouseEvent, QPainter,
                            QPainterPath, QPalette, QPaintEvent, QPen,
                            QPixmap, QTextCursor)
-from PySide6.QtWidgets import (QAbstractScrollArea, QDockWidget, QFormLayout,
-                               QFrame, QHBoxLayout, QLabel, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QScrollArea,
-                               QSlider, QVBoxLayout, QWidget, QApplication,
-                               QPushButton)
+from PySide6.QtWidgets import (QAbstractScrollArea, QComboBox, QDockWidget,
+                               QFormLayout, QFrame, QHBoxLayout, QLabel,
+                               QMessageBox, QPlainTextEdit, QProgressBar,
+                               QScrollArea, QSlider, QVBoxLayout, QWidget,
+                               QApplication, QPushButton)
 
 from auto_captioning.captioning_thread import CaptioningThread
 from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
                                             KV_CACHE_TYPE_NAMES,
                                             REASONING_EFFORTS,
                                             UNKNOWN_GPU_LAYERS_MAX,
-                                            get_llama_defaults)
+                                            get_llama_defaults,
+                                            get_reasoning_efforts)
 from auto_captioning.model_subprocess_manager import ModelSubprocessManager
 from auto_captioning.models_list import MODELS, get_setting_groups
 from dialogs.caption_multiple_images_dialog import CaptionMultipleImagesDialog
@@ -302,8 +303,9 @@ class CaptionSettingsForm(QVBoxLayout):
         # Thinking — the llama.cpp models only. The checkbox is a basic
         # row (it controls the caption itself; the reasoning block is
         # stripped from the caption before it is saved); the reasoning-
-        # effort row below it is shown for the Qwen 3.8 only, whose
-        # template takes an effort variable.
+        # effort row below it is shown for the models whose template takes
+        # an effort variable (the Qwen ones), and its items follow the
+        # selected model (see `_update_reasoning_effort_items`).
         self.enable_thinking_check_box = SettingsBigCheckBox(
             key='llama_enable_thinking', default=False)
         self.enable_thinking_check_box.setToolTip(
@@ -322,7 +324,8 @@ class CaptionSettingsForm(QVBoxLayout):
         self.reasoning_effort_combo_box.addItems(REASONING_EFFORTS)
         self.reasoning_effort_combo_box.setToolTip(
             'How much the model thinks before writing the caption '
-            '(Qwen 3.8 only, with thinking enabled).')
+            '(Qwen models only, with thinking enabled; the available '
+            'values depend on the selected model).')
         self._register(self.basic_settings_form,
                        self.reasoning_effort_combo_box,
                        SettingGroup.REASONING_EFFORT)
@@ -863,6 +866,36 @@ class CaptionSettingsForm(QVBoxLayout):
         # The range/value change above is signal-blocked (it must not
         # persist), so refresh the label here.
         self._sync_gpu_layers_label()
+        self._update_reasoning_effort_items(model_id)
+
+    def _update_reasoning_effort_items(self, model_id: str):
+        """Repopulate the reasoning-effort combo for the selected model.
+
+        The accepted effort values differ per model (the Qwen 4 template
+        raises on values its list does not contain), so the items follow
+        the model. The persisted value is kept when the new model accepts
+        it; otherwise the combo shows the default without persisting it
+        (the stored value survives for the model that accepts it). All
+        under blocked signals so the swap itself is never persisted.
+        """
+        efforts = get_reasoning_efforts(model_id)
+        combo_box = self.reasoning_effort_combo_box
+        persisted = self.settings.value(
+            combo_box.key,
+            defaultValue=DEFAULT_LLAMA_SETTINGS['reasoning_effort'],
+            type=str)
+        target = (persisted if persisted in efforts
+                  else DEFAULT_LLAMA_SETTINGS['reasoning_effort'])
+        combo_box.blockSignals(True)
+        try:
+            combo_box.clear()
+            # `SettingsComboBox.addItems` would connect another persistence
+            # handler on every model switch; the base-class method swaps the
+            # items without it.
+            QComboBox.addItems(combo_box, efforts)
+            combo_box.setCurrentText(target)
+        finally:
+            combo_box.blockSignals(False)
 
     def _sync_gpu_layers_label(self):
         # The slider's top position is "All"; the other positions are

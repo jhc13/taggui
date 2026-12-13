@@ -26,6 +26,22 @@ KV_CACHE_TYPE_NAMES: list[str] = list(KV_CACHE_TYPES)
 # set: the template's default is `xhigh`.
 REASONING_EFFORTS: list[str] = ['xhigh', 'medium', 'low']
 
+# The Qwen 4 chat template's `reasoning_effort` values — it raises on
+# anything else (and `medium` is NOT one of them). The template's default
+# is `high`; `xhigh` (the app-wide default) is kept because that is the
+# effort the model's published quality numbers were measured at.
+QWEN4_REASONING_EFFORTS: list[str] = ['xhigh', 'high', 'low']
+
+# The thinking-block end token of the Qwen models — Qwen 3.8 and Qwen 4
+# share it (verified against the Qwen 4 chat template); the tokenizer
+# renders it as literal text in completions, so the thinking block is
+# split at its last occurrence. `models/qwen_3_8.py` carries the same
+# token as a literal. Built from parts so no file contains the raw
+# marker (it collides with markup that the tooling around this repo
+# processes — the same reason `tests/test_llama_settings.py` builds it
+# from parts).
+QWEN_THINKING_END_TOKEN = '<' + '/think' + '>'
+
 # The GPU-layers spin box's maximum for a llama model whose layer count
 # the app does not know (the combo box is editable, so a user can enter a
 # custom id that still dispatches to the llama backend).
@@ -54,6 +70,12 @@ DEFAULT_LLAMA_SETTINGS: dict = {
 # libllama and is not counted here).
 _GEMMA4_DEFAULTS = {'n_ctx': 4096, 'gpu_layers_max': 60}
 _QWEN38_DEFAULTS = {'n_ctx': 8192, 'gpu_layers_max': 64}
+# Qwen4-35B-A3B: 40 layers (30 Gated DeltaNet + 10 sparse attention). The
+# context default fits the worst case (image tokens <= 4096 + prompt +
+# `max_new_tokens` 2048); only the 10 sparse-attention layers use KV, so
+# the context is cheap. The MTP layer is not counted (it is loaded only
+# for speculative decoding, which the app does not use).
+_QWEN4_DEFAULTS = {'n_ctx': 8192, 'gpu_layers_max': 40}
 
 
 def get_llama_settings(caption_settings: dict) -> dict:
@@ -83,7 +105,25 @@ def get_llama_defaults(model_id: str) -> dict:
         return dict(_GEMMA4_DEFAULTS)
     if 'qwen3.8' in lowercase_model_id:
         return dict(_QWEN38_DEFAULTS)
+    if 'qwen4' in lowercase_model_id:
+        return dict(_QWEN4_DEFAULTS)
     return {'n_ctx': DEFAULT_LLAMA_SETTINGS['n_ctx'], 'gpu_layers_max': None}
+
+
+def get_reasoning_efforts(model_id: str) -> list[str]:
+    """The `reasoning_effort` values the model's chat template accepts.
+
+    Mirrors `get_llama_defaults`' dispatch (same substring matching, same
+    precedence) but returns plain values, so the settings form can populate
+    its combo box without importing a model class. Ids that are not one of
+    the models with their own effort values get the shared list (the Qwen
+    3.8 and every other template-using id; the row is hidden for the models
+    whose template does not take an effort variable at all).
+    """
+    lowercase_model_id = model_id.lower()
+    if 'qwen4' in lowercase_model_id:
+        return list(QWEN4_REASONING_EFFORTS)
+    return list(REASONING_EFFORTS)
 
 
 def build_llama_kwargs(llama_settings: dict) -> dict:
@@ -109,7 +149,8 @@ def build_llama_kwargs(llama_settings: dict) -> dict:
 
 
 def build_template_variables(llama_settings: dict,
-                             supports_reasoning_effort: bool) -> dict:
+                             supports_reasoning_effort: bool,
+                             efforts: list[str] | None = None) -> dict:
     """The variables rendered into the GGUF chat template for
     `llama_settings`.
 
@@ -118,13 +159,19 @@ def build_template_variables(llama_settings: dict,
     block — the model's behavior before this setting existed. The
     `reasoning_effort` variable is passed only for models whose template
     takes it, and only while thinking is on (the template reads it in
-    the thinking branch only)."""
+    the thinking branch only — and the Qwen 4 template raises on a
+    conflicting `enable_thinking`/`reasoning_effort` combination, so
+    passing the effort only with thinking on is also conflict-safe).
+    `efforts` are the model's accepted effort values
+    (`get_reasoning_efforts`); `None` means the shared list."""
+    if efforts is None:
+        efforts = REASONING_EFFORTS
     variables = {'enable_thinking': bool(
         llama_settings.get('enable_thinking',
                            DEFAULT_LLAMA_SETTINGS['enable_thinking']))}
     if variables['enable_thinking'] and supports_reasoning_effort:
         effort = llama_settings.get('reasoning_effort')
-        if effort not in REASONING_EFFORTS:
+        if effort not in efforts:
             effort = DEFAULT_LLAMA_SETTINGS['reasoning_effort']
         variables['reasoning_effort'] = effort
     return variables

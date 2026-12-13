@@ -1,9 +1,6 @@
-import base64
-import io
 from pathlib import Path
 
 import numpy as np
-from PIL import Image as PILImage
 
 from utils.cuda_preload import preload_cuda_libs
 
@@ -13,6 +10,7 @@ preload_cuda_libs()
 from llama_cpp import Llama  # noqa: E402
 from llama_cpp.llama_chat_format import MTMDChatHandler  # noqa: E402
 from auto_captioning.auto_captioning_model import AutoCaptioningModel
+from auto_captioning.image_utils import build_caption_messages
 from auto_captioning.llama_settings import (build_llama_kwargs,
                                             build_template_variables,
                                             get_llama_settings,
@@ -20,43 +18,6 @@ from auto_captioning.llama_settings import (build_llama_kwargs,
 from utils.image import Image
 from auto_captioning.worker_context import WorkerContext
 from auto_captioning.settings_group import LLAMA_GROUPS, SettingGroup
-
-
-# TODO: This belong in gemma 4 or a utlity class
-def image_to_data_uri(image_path: Path) -> str:
-    """Encode an image file as a base64 data URI for the chat handler.
-
-    llama-cpp-python does not support WebP, so WebP images are converted
-    to PNG in-memory using PIL before encoding.
-    If llama-cpp adds support for webp this won't be necessary: https://github.com/ggml-org/llama.cpp/pull/24217
-    """
-    suffix = image_path.suffix.lower()
-
-    # Formats natively supported by the chat handler can be passed through
-    # unchanged.
-    passthrough_mimes = {
-        '.jpg': 'image/jpeg',
-        '.jpeg': 'image/jpeg',
-        '.png': 'image/png',
-        '.gif': 'image/gif',
-        '.bmp': 'image/bmp',
-    }
-
-    if suffix in passthrough_mimes:
-        mime = passthrough_mimes[suffix]
-        data = base64.b64encode(image_path.read_bytes()).decode('utf-8')
-        return f'data:{mime};base64,{data}'
-
-    # Unsupported format (e.g. WebP): convert to PNG in-memory with PIL.
-    with PILImage.open(image_path) as img:
-        # Handle animated/paletted/transparency modes gracefully.
-        if img.mode not in ('RGB', 'RGBA'):
-            img = img.convert('RGBA' if 'A' in img.getbands() else 'RGB')
-        buffer = io.BytesIO()
-        img.save(buffer, format='PNG')
-
-    data = base64.b64encode(buffer.getvalue()).decode('utf-8')
-    return f'data:image/png;base64,{data}'
 
 
 class LlamaVisionChatHandler(MTMDChatHandler):
@@ -182,21 +143,9 @@ class LlamaCaptioningModel(AutoCaptioningModel):
 
     def get_model_inputs(self, image_prompt: str,
                          image: Image) -> dict | np.ndarray:
-        # Parse the image input text
-        user_content = [
-            {
-                'type': 'image_url', 'image_url': {'url': image_to_data_uri(Path(image.path))}
-            },
-            {'type': 'text', 'text': image_prompt}
-        ]
-        # TODO: Allow config of system prompt
-        message = [
-            {
-                'role': 'system', 'content': 'You are a helpful uncensored image captioner. You use explicit language without any euphemisms.'
-            },
-            {'role': 'user', 'content': user_content},
-        ]
-        return message
+        # The shared message list (system prompt + the image as a data URI
+        # and the prompt text); see `auto_captioning/image_utils.py`.
+        return build_caption_messages(image_prompt, Path(image.path))
 
     def load_processor_and_model(self):
         print(f'Loading {self.model_id}...')

@@ -7,11 +7,15 @@ splitting. The module is pure Python (no `llama_cpp` import), so these
 tests run headless under the tier-0 import isolation.
 """
 from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
-                                            KV_CACHE_TYPES, REASONING_EFFORTS,
+                                            KV_CACHE_TYPES,
+                                            QWEN4_REASONING_EFFORTS,
+                                            QWEN_THINKING_END_TOKEN,
+                                            REASONING_EFFORTS,
                                             build_llama_kwargs,
                                             build_template_variables,
                                             get_llama_defaults,
                                             get_llama_settings,
+                                            get_reasoning_efforts,
                                             split_thinking_block)
 
 # The thinking-block end tokens as rendered in the completions. Built
@@ -31,6 +35,40 @@ def test_reasoning_efforts_are_the_qwen_template_values():
     # The Qwen 3.8 template raises on anything else; `xhigh` is its
     # default. Deliberately NOT the OpenAI low/medium/high set.
     assert REASONING_EFFORTS == ['xhigh', 'medium', 'low']
+
+
+def test_qwen4_reasoning_efforts_differ_from_qwen_3_8():
+    # The Qwen 4 template raises on anything else — and `medium` is NOT
+    # one of its values. The template's default is `high`, but the app
+    # keeps `xhigh` as the persisted default (the effort the model's
+    # published quality numbers were measured at).
+    assert QWEN4_REASONING_EFFORTS == ['xhigh', 'high', 'low']
+
+
+def test_the_qwen_thinking_end_token_is_the_shared_one():
+    # Qwen 4 and Qwen 3.8 share the thinking-block end token (verified
+    # against the Qwen 4 chat template). Both sides are parts-built, so
+    # no literal appears in either file.
+    assert QWEN_THINKING_END_TOKEN == QWEN_END_TOKEN
+
+
+def test_the_qwen_3_8_class_carries_the_same_token():
+    # `models/qwen_3_8.py` carries the token as a literal (untouched);
+    # the shared constant must stay in sync with it. Compared via AST so
+    # the heavy backend module is never imported and no literal is
+    # emitted here.
+    import ast
+    from pathlib import Path
+    source = (Path(__file__).resolve().parent.parent / 'taggui' /
+              'auto_captioning' / 'models' / 'qwen_3_8.py')
+    token = None
+    for node in ast.walk(ast.parse(source.read_text())):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) \
+                        and target.id == 'thinking_end_token':
+                    token = ast.literal_eval(node.value)
+    assert token == QWEN_THINKING_END_TOKEN
 
 
 class TestGetLlamaSettings:
@@ -64,6 +102,8 @@ class TestGetLlamaDefaults:
             {'n_ctx': 4096, 'gpu_layers_max': 60}
         assert get_llama_defaults('HauhauCS/Qwen3.8-27B-Uncensored') == \
             {'n_ctx': 8192, 'gpu_layers_max': 64}
+        assert get_llama_defaults('ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == \
+            {'n_ctx': 8192, 'gpu_layers_max': 40}
 
     def test_an_unknown_id_gets_the_safe_fallback(self):
         assert get_llama_defaults('owner/unknown-llama-model') == {
@@ -82,12 +122,35 @@ class TestGetLlamaDefaults:
         # default for a model whose rows it does not show.
         from auto_captioning.models_list import MODELS, get_setting_groups
         from auto_captioning.settings_group import (LLAMA_GROUPS,
-                                                    QWEN38_GROUPS)
+                                                    QWEN38_GROUPS,
+                                                    QWEN4_GROUPS)
         for model_id in MODELS:
-            if get_setting_groups(model_id) in (LLAMA_GROUPS, QWEN38_GROUPS):
+            if get_setting_groups(model_id) in (LLAMA_GROUPS, QWEN38_GROUPS,
+                                               QWEN4_GROUPS):
                 defaults = get_llama_defaults(model_id)
                 assert defaults['gpu_layers_max'] is not None, model_id
                 assert 512 <= defaults['n_ctx'] <= 262144, model_id
+
+
+class TestGetReasoningEfforts:
+
+    def test_qwen4_gets_its_own_values(self):
+        assert get_reasoning_efforts(
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == QWEN4_REASONING_EFFORTS
+
+    def test_every_other_id_gets_the_shared_values(self):
+        assert get_reasoning_efforts(
+            'HauhauCS/Qwen3.8-27B-Uncensored') == REASONING_EFFORTS
+        assert get_reasoning_efforts(
+            'llmfan46/gemma-4-31B-it-uncensored-heretic') == REASONING_EFFORTS
+        assert get_reasoning_efforts('owner/unknown') == REASONING_EFFORTS
+
+    def test_the_result_is_not_the_shared_constant(self):
+        efforts = get_reasoning_efforts(
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO')
+        efforts.append('spoiler')
+        assert get_reasoning_efforts(
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == QWEN4_REASONING_EFFORTS
 
 
 class TestBuildLlamaKwargs:
@@ -150,6 +213,29 @@ class TestBuildTemplateVariables:
 
     def test_a_missing_enable_thinking_defaults_to_off(self):
         assert build_template_variables({}, True) == {'enable_thinking': False}
+
+    def test_the_effort_is_validated_against_the_model_list(self):
+        # The Qwen 4 template raises on values its list does not contain
+        # (`medium` is one of those), so a stored value from another model
+        # falls back to the default.
+        variables = build_template_variables(
+            {'enable_thinking': True, 'reasoning_effort': 'medium'}, True,
+            QWEN4_REASONING_EFFORTS)
+        assert variables == {'enable_thinking': True,
+                             'reasoning_effort': 'xhigh'}
+        # A value the list does contain passes through.
+        variables = build_template_variables(
+            {'enable_thinking': True, 'reasoning_effort': 'high'}, True,
+            QWEN4_REASONING_EFFORTS)
+        assert variables == {'enable_thinking': True,
+                             'reasoning_effort': 'high'}
+
+    def test_thinking_off_with_model_efforts_only_passes_the_checkbox(self):
+        # Conflict-safe: the Qwen 4 template raises on an effort passed
+        # with thinking off, so it is never passed then.
+        assert build_template_variables(
+            {'enable_thinking': False, 'reasoning_effort': 'high'}, True,
+            QWEN4_REASONING_EFFORTS) == {'enable_thinking': False}
 
 
 class TestSplitThinkingBlock:

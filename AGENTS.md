@@ -52,7 +52,7 @@ does not):
 
 There is **no** web backend, CI, or package manifest
 (`pyproject.toml`/`setup.py`) — it is a plain script-based app. There **is**
-an in-repo pytest suite (`tests/`, ~675 tests, gated code coverage) —
+an in-repo pytest suite (`tests/`, ~840 tests, gated code coverage) —
 see "Tests".
 
 ## Running it
@@ -91,7 +91,7 @@ see "Tests".
 
 ## Tests
 
-There is an in-repo pytest suite (`tests/`, 30 test files, ~675 tests,
+There is an in-repo pytest suite (`tests/`, 34 test files, ~840 tests,
 including 3 `slow` end-to-end pHash-scan tests). It verifies existing
 behavior — it is a regression net, not a spec. The full design, the
 per-module tier plan, and the measured numbers live in
@@ -230,9 +230,17 @@ taggui/auto_captioning/transformers_captioning_model.py  Hugging Face backend
 taggui/auto_captioning/llama_captioning_model.py       llama-cpp-python (GGUF)
                                    backend: chat handler, data-URI images,
                                    generation params, thinking settings
-taggui/auto_captioning/llama_settings.py   The llama backend's load and
+taggui/auto_captioning/llama_server_captioning_model.py  llama-server subprocess
+                                   backend (Qwen4): server lifecycle, loopback
+                                   HTTP client, second-shard layout, download
+                                   path — never imports `llama_cpp`
+taggui/auto_captioning/image_utils.py  Shared image helpers: the data-URI
+                                   encoder (WebP → PNG conversion) and the
+                                   caption message list both llama backends use
+taggui/auto_captioning/llama_settings.py   The llama backends' load and
                                    thinking settings as plain data (KV cache
-                                   type map, per-model defaults, `Llama`
+                                   type map, per-model defaults, per-model
+                                   reasoning-effort values, `Llama`
                                    kwargs / template-variable builders,
                                    thinking-block splitting) — pure Python,
                                    imported at app startup by the settings form
@@ -1140,6 +1148,12 @@ item falls back to `Path`.
 - The auto-captioner's per-model settings (prompt, device, seed, temperature,
   ...) are also persisted this way, keyed by the widget key strings in
   `auto_captioner.py`.
+- Auto-captioning, llama-server backend (fork): `llama_server_path`
+  (`''` default = look the `llama-server` binary up on the PATH) — the
+  binary for the models that run through a llama-server subprocess
+  (Qwen4; see "Class hierarchy for models"). It has a Settings-dialog row
+  next to the models directory; it is read when a model is loaded, so no
+  restart is needed (no restart warning is connected to it).
 - Storage (fork): `storage_backend` (`'sqlite'` default, or `'text'`) and
   `database_path` (`''` default = the platform default location, see
   "Storage backends and the database"). Both are managed by the Settings
@@ -1277,9 +1291,11 @@ AutoCaptioningModel (ABC; auto_captioning_model.py)
 │   ├── Phi3Vision
 │   ├── WdTagger   (ONNX Runtime, not actually transformers — see below)
 │   └── PixAiTagger (torch ViT-Det classifier — see below)
-└── LlamaCaptioningModel (llama_captioning_model.py)
-    ├── Gemma4
-    └── Qwen38
+├── LlamaCaptioningModel (llama_captioning_model.py)
+│   ├── Gemma4
+│   └── Qwen38
+└── LlamaServerCaptioningModel (llama_server_captioning_model.py)
+    └── Qwen4   (llama-server subprocess backend — see below)
 ```
 
 - `get_model_class(model_id)` in `models_list.py` dispatches by **substring
@@ -1327,6 +1343,26 @@ AutoCaptioningModel (ABC; auto_captioning_model.py)
   `supports_reasoning_effort` / `thinking_end_token` class attributes and the
   `get_setting_groups` override; see "llama.cpp model-load and thinking
   settings").
+- **Qwen4 runs through a `llama-server` subprocess**
+  (`llama_server_captioning_model.py`, fork addition): no released
+  llama-cpp-python supports the Qwen4 architecture (llama.cpp merged it on
+  2026-12-03; llama-cpp-python 0.3.38 — the latest release — predates it
+  and ships no CUDA wheels), so the model runs a `llama-server` binary (a
+  llama.cpp build from December 2026 or newer, on the PATH or via the
+  `llama_server_path` setting) inside the same worker process and talks to
+  it over loopback HTTP (`/v1/chat/completions`). The module never imports
+  `llama_cpp`, and the manager/thread architecture absorbs it unchanged.
+  The load settings (`n_ctx`, `n_gpu_layers`, `kv_cache_type`) are server
+  flags — already covered by `_config_signature` — and the thinking
+  settings are per-request `chat_template_kwargs` (also not in the
+  signature). The model's n-gram table (~41 GB) must sit next to the model
+  file as its second GGUF shard (`...-00002-of-00002.gguf`): the download
+  path links it there (`ensure_second_shard`, never copied); local mode
+  expects the already-renamed file (LM Studio's documented flow). The
+  image-token budget (`--image-min-tokens 1024 --image-max-tokens 4096`)
+  is a class constant for now. TODO: switch back to the in-process backend
+  when a llama-cpp-python release with Qwen4 support ships CUDA wheels —
+  the module docstring carries the switch recipe.
 
 ### Lazy startup (per-captioner imports)
 
@@ -1356,16 +1392,27 @@ The heavy ML libraries are never imported at app startup:
 - `llama_captioning_model.py` imports `llama_cpp` at module top — acceptable
   because the module is only imported when a llama model is selected (see
   the `llama-cpp-python` RPATH gotcha below).
+- `llama_server_captioning_model.py` (the Qwen4 backend) never imports
+  `llama_cpp` (it drives the `llama-server` binary over HTTP), and its one
+  heavy dependency (`huggingface_hub`, the download path) is imported
+  inside the download function — so `models/qwen_4.py` is safe to import
+  from the dispatch branch (the tier-0 import-isolation test covers it).
 
 Net effect: a browsing/tagging session loads none of `torch`/`transformers`/
 `onnxruntime`/`llama_cpp`, and each captioner loads only its own backend
 (WD Tagger: `onnxruntime`, not `transformers`; PixAi: `transformers`+`torch`;
-llama: `llama_cpp`). Launch went from 3.36 s to 0.22 s
+llama: `llama_cpp`; Qwen4: none — the `llama-server` binary is a separate
+process). Launch went from 3.36 s to 0.22 s
 (`dev_local/perf_lazy_launch_report.md`).
 
 **If you add a model:** register the id in `MODELS`, add a branch to
 `get_model_class`, and mirror it in `get_setting_groups` — do not import
 model classes at module scope in `models_list.py` or `auto_captioner.py`.
+For a model that runs through the `llama-server` binary, subclass
+`LlamaServerCaptioningModel` instead of `LlamaCaptioningModel` (see
+`models/qwen_4.py`): same recipe, plus the n-gram/second-shard hooks
+(`get_ngram_file_name` / `get_second_shard_file_name`) and the
+`llama_settings` defaults + effort values — no `llama_cpp` involved.
 
 ### The caption_settings dict contract
 
@@ -1421,7 +1468,10 @@ and the tier-0 import-isolation test covers it):
   `get_model_class`'s dispatch without importing a class): Gemma 4 →
   `n_ctx` 4096 (8192 OOMs — its sliding-window layers fall back to a
   full-size KV cache) and 60 layers; Qwen 3.8 → 8192 and 64 main layers
-  (the MTP/nextn layer is allocated separately by libllama); unknown ids
+  (the MTP/nextn layer is allocated separately by libllama); Qwen4 → 8192
+  (the worst case fits: image tokens ≤ 4096 + prompt + `max_new_tokens`
+  2048; only the 10 sparse-attention layers use KV) and 40 layers (the MTP
+  layer is not counted — speculative decoding is not used); unknown ids
   → the `DEFAULT_LLAMA_SETTINGS` `n_ctx` (4096) and no layer count (the
   form then caps the GPU-layers row at `UNKNOWN_GPU_LAYERS_MAX`). The
   context default is applied to the form *without persisting it* while
@@ -1453,12 +1503,21 @@ and the tier-0 import-isolation test covers it):
   so `enable_thinking`/`reasoning_effort` are deliberately **not** in
   `_config_signature`; `n_ctx`/`n_gpu_layers`/`kv_cache_type` are
   `Llama` constructor arguments and **are**.
-- **Reasoning effort** (`reasoning_effort`, Qwen 3.8 only, only while
-  thinking is on — the template reads it in the thinking branch): the
-  values are `xhigh`/`medium`/`low` (the template raises on anything
-  else; `xhigh` is its default — **not** the OpenAI low/medium/high set).
+- **Reasoning effort** (`reasoning_effort`, only while thinking is on —
+  the template reads it in the thinking branch): the accepted values are
+  **per model** (`get_reasoning_efforts`, mirroring the dispatch without
+  importing a class): Qwen 3.8 → `xhigh`/`medium`/`low` (its template's
+  default; **not** the OpenAI low/medium/high set); Qwen4 →
+  `xhigh`/`high`/`low` — **no `medium`**, and its template raises on
+  anything else (and on an effort passed with thinking off, so the effort
+  is only ever passed with thinking on — conflict-safe). The form's combo
+  items follow the selected model (`_update_reasoning_effort_items`): a
+  persisted value the new model does not accept is shown as the default
+  **without persisting it** (the stored value survives for the model that
+  accepts it); the repopulation runs under blocked signals.
   `build_template_variables` passes it only when supported and thinking
-  is on, falling back to `xhigh` for an unknown value.
+  is on, falling back to `xhigh` for a value the model's list does not
+  contain (the safety net behind the combo).
 - **Thinking-block splitting** (`split_thinking_block`): the model's
   thinking block ends with a per-model token that the tokenizer renders
   as literal text in the completion (`thinking_end_token` class
@@ -1477,11 +1536,25 @@ and the tier-0 import-isolation test covers it):
   token is absent the whole text is kept as the caption (the model may
   legitimately skip the block) and a note flags the ambiguity when
   thinking was on (a generation cut off inside the block).
+  The two Qwen models share one end token (verified against the Qwen 4
+  chat template): `llama_settings.QWEN_THINKING_END_TOKEN` carries it
+  built from parts — never write the marker literally in new code or
+  tests (it collides with markup the tooling around this repo processes;
+  `tests/test_llama_settings.py` builds it from parts too and checks it
+  against the Qwen 3.8 class attribute via AST, without importing the
+  heavy backend). The llama-server backend splits the same way
+  (`split_server_response`, preferring the server's `reasoning_content`
+  when its reasoning parser extracted the block).
 - **Adding a llama model**: besides the usual recipe steps, give it an
   entry in `llama_settings._GEMMA4_DEFAULTS`/`_QWEN38_DEFAULTS` style
   (the per-model `n_ctx` + layer-count dict) and the dispatch in
   `get_llama_defaults` (keep it in sync with `get_model_class`), and set
-  `thinking_end_token` if its template has a thinking block.
+  `thinking_end_token` if its template has a thinking block. If its
+  template takes a `reasoning_effort` variable with a value set that
+  differs from the shared one, add it to `get_reasoning_efforts` too
+  (the form's combo follows it). For a `llama-server` backend model
+  (no llama-cpp-python support yet), subclass
+  `LlamaServerCaptioningModel` and add the n-gram/second-shard hooks.
 
 ### Prompt handling
 
@@ -1727,6 +1800,22 @@ outrun the model.
   (llama-cpp-python's own loader only adds `CUDA_PATH/bin`+`lib` for a
   *system* toolkit, not the pip-package `nvidia/cu13/bin`), but it has
   never been exercised on a Windows machine.
+- **The Qwen4 model needs a `llama-server` binary from December 2026 or
+  newer** (llama.cpp merged Qwen4 support on 2026-12-03; no released
+  llama-cpp-python has it — see "Class hierarchy for models"). With no
+  binary (not on the PATH, `llama_server_path` unset or wrong) the run
+  fails with the actionable `get_error_message` before any load. The
+  server child is torn down with the worker: the worker's SIGTERM
+  handler + the model's `cleanup()` cover cancel and polite shutdown,
+  and on Linux `PR_SET_PDEATHSIG` (`_set_parent_death_signal`) also
+  covers a worker killed without running its cleanup (SIGKILL, OOM).
+  On macOS/Windows a worker killed that way can orphan the server
+  holding the model's memory — TODO: a Windows job object. The download
+  is ~57 GB (shard 1 + mmproj + the BF16 n-gram table into the app's
+  models directory); the table is **linked** as the model's second shard,
+  never copied. Live verification of the model itself is still pending
+  (the harness llama-server holds the GPU — see
+  `dev_local/qwen4_captioning_model_plan.md` §6).
 - **The llama.cpp kwargs are GPU-oriented; CPU testing is constrained.**
   `type_v=8` (quantized V cache) is rejected without `flash_attn`
   ("quantized V cache requires flash_attn to be enabled"); Gemma 4's

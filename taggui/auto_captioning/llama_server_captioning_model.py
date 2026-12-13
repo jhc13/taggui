@@ -1,0 +1,630 @@
+"""
+The llama-server captioning backend: runs a GGUF vision model in a
+`llama-server` subprocess and talks to it over loopback HTTP
+(`/v1/chat/completions`).
+
+Why a server subprocess instead of the in-process `llama_cpp` library
+(`llama_captioning_model.py`): no released llama-cpp-python version
+supports the Qwen4 architecture (merged into llama.cpp on 2026-12-03;
+llama-cpp-python 0.3.38 — the latest release — predates it and ships no
+CUDA wheels at all), while the `llama-server` binary exposes every flag
+the model needs (the image-token budget, per-request `chat_template_kwargs`
+for the thinking settings, ...). The repo's worker-subprocess architecture
+absorbs the server without changes to `ModelSubprocessManager` or
+`CaptioningThread`: this module must never import `llama_cpp` (the
+lazy-startup invariant, see `auto_captioning/models_list.py`), and the one
+heavy dependency (`huggingface_hub`, download path only) is imported
+inside the download function.
+
+The model files must sit with the n-gram table as the model's second
+shard for Qwen4-style models (see `ensure_second_shard`); llama.cpp loads
+the sibling shard automatically. The token embedding and the n-gram table
+are assigned to the CPU/SSD automatically whatever the GPU-layer offload
+is — no tensor override is needed.
+
+The `device` captioning setting is not honored here (the server picks its
+device itself; the GPU-layers slider is the offload control for this
+backend).
+
+TODO: switch the Qwen4 model back to the in-process `llama_cpp` backend
+once a llama-cpp-python release with Qwen4 support ships CUDA wheels —
+other users would not need the llama-server binary then. The switch is:
+make `models/qwen_4.py` a `LlamaCaptioningModel` subclass (like
+`models/qwen_3_8.py`), keep the download step that places the n-gram table
+as the model's second shard, and set the mtmd context's
+`image_min_tokens` / `image_max_tokens` through an `MTMDChatHandler`
+override (the fields exist in `llama_cpp.mtmd_cpp.mtmd_context_params` but
+`MTMDChatHandler._init_mtmd_context` never sets them). Until then this
+backend needs a llama.cpp build from December 2026 or newer, found on the
+PATH or through the `llama_server_path` setting.
+"""
+import json
+import os
+import platform
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from auto_captioning.auto_captioning_model import AutoCaptioningModel
+from auto_captioning.image_utils import build_caption_messages
+from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
+                                            KV_CACHE_TYPES,
+                                            build_template_variables,
+                                            get_llama_settings,
+                                            get_reasoning_efforts,
+                                            split_thinking_block)
+from auto_captioning.settings_group import LLAMA_GROUPS, SettingGroup
+from auto_captioning.worker_context import WorkerContext
+from utils.image import Image
+from utils.settings import get_settings
+
+# How long the server may take to load the model before it is considered
+# failed. The first cold load reads the model file from disk and maps the
+# (much larger) n-gram table; a generous bound keeps slow disks working.
+_LOAD_TIMEOUT_SECONDS = 600
+# How often the readiness poll checks `/health`.
+_READY_POLL_INTERVAL = 0.5
+# Per-caption request timeout: a full generation (thinking + caption, up
+# to `max_new_tokens`) on a busy machine can take minutes.
+_REQUEST_TIMEOUT_SECONDS = 900
+
+
+def get_default_models_directory() -> Path:
+    """The platform-appropriate default directory for downloaded GGUF model
+    files — a sibling of the database's default location
+    (see `models/image_storage.get_default_database_path`)."""
+    if platform.system() == 'Windows':
+        local_app_data = os.environ.get('LOCALAPPDATA')
+        if local_app_data:
+            base_path = Path(local_app_data)
+        else:
+            base_path = Path.home() / 'AppData' / 'Local'
+        return base_path / 'TagGUI-Describe' / 'models'
+    if platform.system() == 'Darwin':
+        return (Path.home() / 'Library' / 'Application Support'
+                / 'TagGUI-Describe' / 'models')
+    # Linux and other Unix systems.
+    data_home = os.environ.get('XDG_DATA_HOME')
+    if data_home:
+        base_path = Path(data_home)
+    else:
+        base_path = Path.home() / '.local' / 'share'
+    return base_path / 'taggui-describe' / 'models'
+
+
+def find_free_port() -> int:
+    """A loopback port the OS reports as free.
+
+    There is a small race between the probe and the server binding it; the
+    server's load failure surfaces as a load error if it loses the race.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(('127.0.0.1', 0))
+        return probe.getsockname()[1]
+
+
+def resolve_server_binary(configured_path: str) -> tuple[str | None, str | None]:
+    """The llama-server binary to run, and a problem message if there is none.
+
+    The `llama_server_path` setting (a full binary path) wins when set;
+    otherwise `llama-server` is looked up on the PATH. The message is
+    user-facing (it is shown in the Auto-Captioner console as the load
+    error), so it names both ways to fix it.
+    """
+    configured_path = (configured_path or '').strip()
+    if configured_path:
+        path = Path(configured_path).expanduser()
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path), None
+        return None, (
+            f'The llama-server binary at "{configured_path}" was not found '
+            'or is not executable. Check the "llama-server binary path" '
+            'setting (Settings dialog).')
+    found = shutil.which('llama-server')
+    if found:
+        return found, None
+    return None, (
+        'No llama-server binary found. This model runs through '
+        'llama-server: install a llama.cpp build from December 2026 or '
+        'newer (that is when Qwen4 support landed), then put its '
+        'llama-server on your PATH, or set the binary path in the Settings '
+        'dialog ("llama-server binary path").')
+
+
+def _set_parent_death_signal():
+    """`preexec_fn` for the server process: die with the worker (Linux).
+
+    `PR_SET_PDEATHSIG` makes the kernel send SIGTERM to the child when the
+    thread that created it dies — including when the worker is killed
+    (SIGKILL via the manager's shutdown escalation, or the OOM killer) and
+    cannot run its own cleanup, which would otherwise orphan the server
+    holding the model's memory. macOS and Windows have no equivalent; there
+    the worker's SIGTERM handler and the explicit cleanup cover the graceful
+    paths, and a killed worker can orphan the server (see AGENTS.md).
+    Best effort: if the call fails, the graceful paths still apply.
+    """
+    if platform.system() != 'Linux':
+        return
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                               ctypes.c_ulong, ctypes.c_ulong]
+        libc.prctl.restype = ctypes.c_int
+        # PR_SET_PDEATHSIG = 1; arg2 is the signal sent to the child.
+        libc.prctl(1, signal.SIGTERM, 0, 0, 0)
+    except Exception:
+        pass
+
+
+def ensure_second_shard(model_path: Path, ngram_path: Path,
+                        second_shard_name: str) -> Path:
+    """Make the n-gram table available as the model's second GGUF shard.
+
+    llama.cpp's Qwen4 layout expects the n-gram embedding table as the
+    model file's second shard (`...-00001-of-00002.gguf` with
+    `...-00002-of-00002.gguf` next to it); loading the first file loads
+    the sibling automatically. The Hub keeps the table under `ngram/` under
+    its own name, so it is linked — not copied, the table is ~41 GB — next
+    to the model under the shard name. Idempotent: an existing file at the
+    target is left alone; a broken symlink (an interrupted run) is replaced.
+    """
+    target = model_path.parent / second_shard_name
+    if target.exists():
+        return target
+    if target.is_symlink():
+        target.unlink()
+    target.symlink_to(ngram_path.resolve())
+    return target
+
+
+def build_server_args(model_path: str, mmproj_path: str | None, port: int,
+                      llama_settings: dict, image_min_tokens: int,
+                      image_max_tokens: int) -> list[str]:
+    """The `llama-server` command-line arguments for the current settings.
+
+    Pure function (testable). The KV cache type names map to the server's
+    `--cache-type-k`/`--cache-type-v` values (lowercased); the GPU-layer
+    setting's −1 "All" maps to the server's `all`. Flash attention is always
+    on (the quantized KV cache types require it — the same rule as
+    `llama_settings.build_llama_kwargs`). The thinking settings are
+    deliberately NOT here: they are per-request `chat_template_kwargs`
+    (see `get_template_variables`), so changing them does not restart the
+    server. The image-token budget is a class constant for now.
+    """
+    kv_cache_type = llama_settings.get('kv_cache_type')
+    if kv_cache_type not in KV_CACHE_TYPES:
+        kv_cache_type = DEFAULT_LLAMA_SETTINGS['kv_cache_type']
+    n_gpu_layers = int(llama_settings.get(
+        'n_gpu_layers', DEFAULT_LLAMA_SETTINGS['n_gpu_layers']))
+    gpu_layers_arg = 'all' if n_gpu_layers == -1 else str(n_gpu_layers)
+    args = ['--model', str(model_path)]
+    if mmproj_path:
+        args += ['--mmproj', str(mmproj_path)]
+    args += [
+        '--host', '127.0.0.1',
+        '--port', str(port),
+        '--jinja',
+        '--gpu-layers', gpu_layers_arg,
+        '--ctx-size', str(int(llama_settings.get(
+            'n_ctx', DEFAULT_LLAMA_SETTINGS['n_ctx']))),
+        '--cache-type-k', kv_cache_type.lower(),
+        '--cache-type-v', kv_cache_type.lower(),
+        '--flash-attn', 'on',
+        '--image-min-tokens', str(image_min_tokens),
+        '--image-max-tokens', str(image_max_tokens),
+    ]
+    return args
+
+
+def split_server_response(response: dict, thinking_end_token: str | None,
+                          enable_thinking: bool) -> tuple[str, str, str]:
+    """`(thinking, caption, note)` from a `/v1/chat/completions` response.
+
+    The server extracts the model's thinking block into
+    `message.reasoning_content` when its reasoning parser recognizes the
+    template; otherwise the raw content contains the block and it is split
+    at the block's end token — the same split the in-process backend does
+    (`split_thinking_block`). The notes mirror
+    `LlamaCaptioningModel.generate_caption`: an empty caption with thinking
+    on means the generation was likely cut off; a missing end token means
+    the saved caption may contain reasoning text.
+    """
+    choice = response['choices'][0]
+    message = choice.get('message') or {}
+    raw = (message.get('content') or '').strip()
+    reasoning = (message.get('reasoning_content') or '').strip()
+    if reasoning:
+        thinking, caption = reasoning, raw
+    else:
+        thinking, caption = split_thinking_block(raw, thinking_end_token)
+    note = ''
+    if enable_thinking and thinking_end_token:
+        if not caption:
+            note = ('No caption text was found after the thinking '
+                    'block — the generation was likely cut off, so '
+                    'nothing was saved.')
+        elif not reasoning and thinking_end_token not in raw:
+            note = ('The thinking block was never closed — if the '
+                    'generation was cut off inside it, the saved '
+                    'caption may contain reasoning text.')
+    return thinking, caption, note
+
+
+class LlamaServerCaptioningModel(AutoCaptioningModel):
+    """Base for captioning models run through a `llama-server` subprocess.
+
+    The model class hooks mirror `LlamaCaptioningModel`'s (repo id, model /
+    vision / n-gram file names), so a concrete model looks like the
+    in-process ones; the loading path differs (server lifecycle + HTTP
+    instead of the `llama_cpp` library). The load settings
+    (`n_ctx`, `n_gpu_layers`, `kv_cache_type`) are server flags: changing
+    them restarts the worker through
+    `model_subprocess_manager._config_signature` (which already covers
+    them). The thinking settings are per-request template variables.
+    """
+
+    # Whether the model's chat template takes a `reasoning_effort`
+    # variable (the Qwen templates do).
+    supports_reasoning_effort = False
+
+    # The token that ends the model's thinking block in the raw completion
+    # (`None` for models without a thinking block). Never used as a
+    # generation stop sequence — the model must continue and write the
+    # answer after it; it is only a post-hoc split point.
+    thinking_end_token: str | None = None
+
+    # The image-token budget the server is started with (better image
+    # processing). Class constants for now; settings in a future version
+    # (they would then have to join `_config_signature`).
+    image_min_tokens: int = 1024
+    image_max_tokens: int = 4096
+
+    def __init__(self,
+                  worker_context: WorkerContext,
+                  caption_settings: dict):
+        super().__init__(worker_context, caption_settings)
+        generation_params = caption_settings['generation_parameters']
+        self.max_tokens = generation_params['max_new_tokens']
+        self.temperature = generation_params['temperature']
+        self.top_k = generation_params['top_k']
+        self.top_p = generation_params['top_p']
+        self.repeat_penalty = generation_params['repetition_penalty']
+        self.seed = caption_settings['seed']
+        self.llama_settings = get_llama_settings(caption_settings)
+        self.enable_thinking = self.llama_settings['enable_thinking']
+        self.server_process: subprocess.Popen | None = None
+        self.server_url: str | None = None
+
+    @classmethod
+    def get_setting_groups(cls) -> set[SettingGroup]:
+        # TODO configure these groups.
+        return LLAMA_GROUPS
+
+    def update_caption_settings(self, caption_settings: dict):
+        super().update_caption_settings(caption_settings)
+        generation_params = caption_settings['generation_parameters']
+        self.max_tokens = generation_params['max_new_tokens']
+        self.temperature = generation_params['temperature']
+        self.top_k = generation_params['top_k']
+        self.top_p = generation_params['top_p']
+        self.repeat_penalty = generation_params['repetition_penalty']
+        self.seed = caption_settings['seed']
+        # The thinking settings are per-request template variables here, so
+        # they apply to the next caption without a restart. The load
+        # settings are server flags: changing them restarts the worker
+        # through `_config_signature` (a fresh worker spawns a fresh
+        # server).
+        self.llama_settings = get_llama_settings(caption_settings)
+        self.enable_thinking = self.llama_settings['enable_thinking']
+
+    # --- Model class hooks (overridden per model) ------------------------------
+
+    @staticmethod
+    def get_model_repo_id() -> str:
+        raise NotImplementedError("The model repo id must be overidden in a child class")
+
+    @staticmethod
+    def get_model_file_name() -> str:
+        raise NotImplementedError("The model file must be overidden in a child class")
+
+    @staticmethod
+    def get_vision_file_name() -> str:
+        raise NotImplementedError("The vision file must be overidden in a child class")
+
+    @staticmethod
+    def get_ngram_file_name() -> str | None:
+        """The n-gram table's repo path, or `None` for a model without one."""
+        return None
+
+    @staticmethod
+    def get_second_shard_file_name() -> str | None:
+        """The file name the n-gram table is linked as next to the model
+        (the model's second shard), or `None` when there is no n-gram table."""
+        return None
+
+    def get_error_message(self) -> str | None:
+        _server_path, problem = self._resolve_server_binary()
+        return problem
+
+    # --- Template variables (per request) --------------------------------------
+
+    def get_template_variables(self) -> dict:
+        """The chat-template variables sent with every request: thinking
+        on/off and, for templates that take it, the reasoning effort.
+
+        Conflict-safe: the effort is passed only while thinking is on (the
+        Qwen 4 template raises on a conflicting combination), and validated
+        against the model's accepted effort values (`get_reasoning_efforts`).
+        """
+        return build_template_variables(
+            self.llama_settings, self.supports_reasoning_effort,
+            get_reasoning_efforts(self.model_id))
+
+    # --- Loading ----------------------------------------------------------------
+
+    def _resolve_server_binary(self) -> tuple[str | None, str | None]:
+        configured = get_settings().value(
+            'llama_server_path', defaultValue='', type=str)
+        return resolve_server_binary(configured)
+
+    def _shard_file_names(self) -> tuple[str | None, str | None]:
+        """The n-gram table's repo path and the file name it is linked as
+        next to the model, validated as a pair.
+
+        The two hooks are independent (both default to `None`), but a model
+        with an n-gram table needs both: overriding only one would otherwise
+        fail deep in the loading path with a `TypeError` (a file name is
+        combined with a `Path`), so the mismatch is reported here with the
+        hook names instead.
+        """
+        ngram_file_name = self.get_ngram_file_name()
+        second_shard_file_name = self.get_second_shard_file_name()
+        if bool(ngram_file_name) != bool(second_shard_file_name):
+            raise RuntimeError(
+                'The n-gram table hooks must be set together: '
+                'get_ngram_file_name() and get_second_shard_file_name() '
+                'each return None or a file name — a model with an n-gram '
+                'table needs the name its table is linked as next to the '
+                'model file.')
+        return ngram_file_name, second_shard_file_name
+
+    def _resolve_model_files(self) -> dict:
+        """The model / mmproj / second-shard paths for the server arguments.
+
+        Local mode (`models_directory_path` set): the files sit directly
+        under it with the class's exact file names, the n-gram table already
+        named as the model's second shard. Download mode: the files are
+        fetched from the Hub into the app's models directory (a one-time
+        download of several tens of GB for Qwen4), and the n-gram table is
+        linked as the second shard.
+        """
+        models_directory_path = self.context.models_directory_path
+        ngram_file_name, second_shard_file_name = self._shard_file_names()
+        if models_directory_path:
+            model_path = models_directory_path / self.get_model_file_name()
+            if not model_path.is_file():
+                raise RuntimeError(
+                    f'The model file was not found: {model_path}')
+            mmproj_path = models_directory_path / self.get_vision_file_name()
+            if not mmproj_path.is_file():
+                raise RuntimeError(
+                    f'The vision (mmproj) file was not found: {mmproj_path}')
+            paths = {'model': str(model_path), 'mmproj': str(mmproj_path)}
+            if ngram_file_name:
+                second_shard_path = (
+                    models_directory_path / second_shard_file_name)
+                if not second_shard_path.exists():
+                    raise RuntimeError(
+                        f'The n-gram table must sit next to the model as '
+                        f'"{second_shard_file_name}" '
+                        f'(the file the Hub keeps under "{ngram_file_name}"; '
+                        f'rename or link it — see the model card). '
+                        f'Expected: {second_shard_path}')
+                paths['second_shard'] = str(second_shard_path)
+            return paths
+        return self._download_model_files()
+
+    def _download_model_files(self) -> dict:
+        # Lazy import: `huggingface_hub` is only needed for the download
+        # path (the lazy-startup invariant).
+        from huggingface_hub import snapshot_download
+
+        repo_id = self.get_model_repo_id()
+        ngram_file_name, second_shard_file_name = self._shard_file_names()
+        file_names = [self.get_model_file_name(),
+                      self.get_vision_file_name()]
+        if ngram_file_name:
+            file_names.append(ngram_file_name)
+        local_dir = get_default_models_directory() / repo_id
+        print(f'Downloading {repo_id} (a one-time download of several '
+              'tens of GB for vision models with an n-gram table)...')
+        snapshot_download(repo_id=repo_id, allow_patterns=file_names,
+                          local_dir=str(local_dir))
+        paths = {
+            'model': str(Path(local_dir) / self.get_model_file_name()),
+            'mmproj': str(Path(local_dir) / self.get_vision_file_name()),
+        }
+        if ngram_file_name:
+            ngram_path = Path(local_dir) / ngram_file_name
+            # `snapshot_download` skips an `allow_patterns` entry that
+            # matches nothing in the repository, so a wrong n-gram file
+            # name would leave the table missing — linking it would create
+            # a broken symlink and an obscure server load error instead of
+            # this one.
+            if not ngram_path.is_file():
+                raise RuntimeError(
+                    f'The n-gram table was not downloaded: "{repo_id}" has '
+                    f'no file matching "{ngram_file_name}" (check the name '
+                    f'against the repository). Expected: {ngram_path}')
+            second_shard = ensure_second_shard(
+                Path(paths['model']), ngram_path, second_shard_file_name)
+            paths['second_shard'] = str(second_shard)
+        return paths
+
+    def load_processor_and_model(self):
+        print(f'Loading {self.model_id}...')
+        server_path, problem = self._resolve_server_binary()
+        if problem:
+            # `get_error_message` runs before this in the worker, so the
+            # problem is normally already reported; this is the guard for
+            # any other call path.
+            raise RuntimeError(problem)
+        paths = self._resolve_model_files()
+        port = find_free_port()
+        args = build_server_args(paths['model'], paths['mmproj'], port,
+                                 self.llama_settings,
+                                 self.image_min_tokens,
+                                 self.image_max_tokens)
+        self.server_url = f'http://127.0.0.1:{port}'
+        self._start_server(server_path, args)
+        self._wait_until_ready()
+
+    def _start_server(self, server_path: str, args: list[str]):
+        print('Starting llama-server: ' + ' '.join([server_path, *args]))
+        self.server_process = subprocess.Popen(
+            [server_path, *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            # Linux: the server dies with the worker even if the worker is
+            # killed (see `_set_parent_death_signal`). The worker is
+            # single-threaded at this point (the pump thread starts below),
+            # so the preexec_fn is safe here.
+            preexec_fn=_set_parent_death_signal)
+        # The server's output is pumped into the worker's stdout, which the
+        # worker redirects into the response queue — the model-load progress
+        # and any server errors reach the Auto-Captioner console.
+        threading.Thread(target=self._pump_server_output, daemon=True).start()
+
+    def _pump_server_output(self):
+        process = self.server_process
+        if process is None or process.stdout is None:
+            return
+        try:
+            for line in process.stdout:
+                print(line.rstrip('\n'))
+        except Exception:
+            pass
+        finally:
+            try:
+                process.stdout.close()
+            except Exception:
+                pass
+
+    def _wait_until_ready(self):
+        deadline = time.monotonic() + _LOAD_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            if self.server_process.poll() is not None:
+                raise RuntimeError(
+                    'The llama-server process exited unexpectedly while '
+                    'loading the model — see the console output above for '
+                    'the error. (The model needs a llama.cpp build from '
+                    'December 2026 or newer.)')
+            if self._is_ready():
+                return
+            time.sleep(_READY_POLL_INTERVAL)
+        raise RuntimeError(
+            f'The llama-server did not become ready within '
+            f'{_LOAD_TIMEOUT_SECONDS} seconds — see the console output '
+            'above.')
+
+    def _is_ready(self) -> bool:
+        try:
+            with urllib.request.urlopen(
+                    f'{self.server_url}/health',
+                    timeout=2) as response:
+                return getattr(response, 'status', response.code) == 200
+        except Exception:
+            return False
+
+    # --- Captioning ---------------------------------------------------------------
+
+    def get_model_inputs(self, image_prompt: str,
+                         image: Image) -> dict:
+        return build_caption_messages(image_prompt, Path(image.path))
+
+    def generate_caption(self, model_inputs: dict,
+                         image_prompt: str) -> tuple[str, str]:
+        payload = {
+            'messages': model_inputs,
+            'chat_template_kwargs': self.get_template_variables(),
+            'max_tokens': self.max_tokens,
+            'temperature': self.temperature,
+            'top_k': self.top_k,
+            'top_p': self.top_p,
+            'repeat_penalty': self.repeat_penalty,
+            'seed': self.seed,
+        }
+        response = self._post_json('/v1/chat/completions', payload)
+        thinking, caption, note = split_server_response(
+            response, self.thinking_end_token, self.enable_thinking)
+        # Mirror `LlamaCaptioningModel.generate_caption` so that
+        # `Remove tag separators in caption` is honored: replace the tag
+        # separator with a space so the caption is kept as a single
+        # free-form tag.
+        if self.remove_tag_separators:
+            caption = caption.replace(self.context.tag_separator, ' ').strip()
+        console_output = '\n\n'.join(
+            part for part in (thinking, caption, f'({note})' if note else '')
+            if part)
+        return caption, console_output
+
+    def _post_json(self, path: str, payload: dict) -> dict:
+        url = f'{self.server_url}{path}'
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST')
+        try:
+            with urllib.request.urlopen(
+                    request, timeout=_REQUEST_TIMEOUT_SECONDS) as response:
+                return json.loads(response.read().decode('utf-8'))
+        except urllib.error.HTTPError as error:
+            detail = ''
+            try:
+                detail = error.read().decode('utf-8', errors='replace')[:500]
+            except Exception:
+                pass
+            raise RuntimeError(
+                f'The llama-server rejected the request '
+                f'(HTTP {error.code}): {detail or error.reason}')
+        except urllib.error.URLError as error:
+            raise RuntimeError(
+                f'Cannot reach the llama-server: {error.reason}')
+
+    # --- Teardown ------------------------------------------------------------------
+
+    def cleanup(self):
+        """Terminate the server process. Never raises.
+
+        Called from the worker's `finally` (polite shutdown) and from its
+        SIGTERM handler path (`ModelSubprocessManager.cancel()` terminates
+        the worker; the handler turns that into a clean exit that runs the
+        same cleanup, so the server is never left holding the model's
+        memory). A worker killed by SIGKILL cannot run this — on Linux the
+        kernel still tears the server down (`_set_parent_death_signal`); on
+        macOS/Windows it may be orphaned (see AGENTS.md).
+        """
+        process = self.server_process
+        if process is None:
+            return
+        self.server_process = None
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+        except Exception:
+            pass

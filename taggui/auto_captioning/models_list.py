@@ -2,8 +2,8 @@ import importlib
 
 from auto_captioning.auto_captioning_model import AutoCaptioningModel
 from auto_captioning.settings_group import (LLAMA_GROUPS, PIXAI_TAGGER_GROUPS,
-                                            QWEN38_GROUPS, SettingGroup,
-                                            TRANSFORMERS_GROUPS,
+                                            QWEN38_GROUPS, QWEN4_GROUPS,
+                                            SettingGroup, TRANSFORMERS_GROUPS,
                                             WD_TAGGER_GROUPS)
 
 # The model classes are deliberately *not* imported at module level. Importing
@@ -56,7 +56,8 @@ MODELS = [
     'Salesforce/blip2-flan-t5-xxl',
     'microsoft/kosmos-2-patch14-224',
     'llmfan46/gemma-4-31B-it-uncensored-heretic',
-    'HauhauCS/Qwen3.8-27B-Uncensored'
+    'HauhauCS/Qwen3.8-27B-Uncensored',
+    'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO'
 ]
 
 
@@ -143,6 +144,11 @@ def get_model_class(model_id: str) -> type[AutoCaptioningModel]:
         return _import_llama_model('auto_captioning.models.gemma_4', 'Gemma4')
     if 'qwen3.8' in lowercase_model_id:
         return _import_llama_model('auto_captioning.models.qwen_3_8', 'Qwen38')
+    if 'qwen4' in lowercase_model_id:
+        # The Qwen4 model runs through the llama-server backend, which never
+        # imports `llama_cpp` — no CUDA shared-library rewording needed here.
+        from auto_captioning.models.qwen_4 import Qwen4
+        return Qwen4
     # Unknown models default to the generic transformers backend, which can
     # load any Hugging Face repo or local model directory.
     from auto_captioning.transformers_captioning_model import (
@@ -185,5 +191,7 @@ def get_setting_groups(model_id: str) -> set[SettingGroup]:
         return LLAMA_GROUPS
     if 'qwen3.8' in lowercase_model_id:
         return QWEN38_GROUPS
+    if 'qwen4' in lowercase_model_id:
+        return QWEN4_GROUPS
     # Unknown models default to the generic transformers backend.
     return TRANSFORMERS_GROUPS

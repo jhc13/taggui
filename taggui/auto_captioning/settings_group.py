@@ -32,7 +32,7 @@ class SettingGroup(Enum):
     KV_CACHE_TYPE = ("KV cache type", True)
     # The llama.cpp thinking settings. The checkbox is a basic row (it
     # controls the caption itself); the reasoning-effort row is shown for
-    # the Qwen 3.8 only, whose template takes an effort variable.
+    # the models whose template takes an effort variable (the Qwen ones).
     ENABLE_THINKING = ("Enable thinking", False)
     REASONING_EFFORT = ("Reasoning effort", False)
     GPU_INDEX = ("GPU index", True)
@@ -111,6 +111,15 @@ LLAMA_GROUPS: set[SettingGroup] = SHARED_GROUPS | {
 # The Qwen 3.8 adds the reasoning-effort row: its chat template takes a
 # `reasoning_effort` variable (the Gemma 4's does not).
 QWEN38_GROUPS: set[SettingGroup] = LLAMA_GROUPS | {
+    SettingGroup.REASONING_EFFORT,
+}
+
+# Qwen4 adds the reasoning-effort row as well (its template takes a
+# `reasoning_effort` variable with a different value set — see
+# `llama_settings.QWEN4_REASONING_EFFORTS`). It runs through the
+# llama-server backend (see `llama_server_captioning_model.py`), but the
+# rows are the same llama.cpp ones.
+QWEN4_GROUPS: set[SettingGroup] = LLAMA_GROUPS | {
     SettingGroup.REASONING_EFFORT,
 }
 
