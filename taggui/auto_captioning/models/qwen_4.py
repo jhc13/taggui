@@ -18,9 +18,10 @@ class Qwen4(LlamaServerCaptioningModel):
     card's recommendation, not benchmarked against Q8_0) — and llama.cpp's
     Qwen4 layout expects it as the model's second shard, so the download step
     links the chosen one (the `llama_settings` `ngram_table` setting, default
-    Q8_0) as `...-00002-of-00002.gguf` next to the model file (the local-file
-    layout already has that name — LM Studio's documented flow is the same
-    rename). The token embedding and the table are assigned to the CPU/SSD
+    BF16 — the model card's recommendation) as `...-00002-of-00002.gguf` next
+    to the model file (the local-file layout already has that name — LM
+    Studio's documented flow is the same rename). The token embedding and
+    the table are assigned to the CPU/SSD
     automatically whatever the GPU-layer offload is; the table stays on the
     SSD, memory-mapped, and only the rows a token needs are read.
 
@@ -74,8 +75,9 @@ class Qwen4(LlamaServerCaptioningModel):
     def get_ngram_file_name(self) -> str:
         """The chosen n-gram table's repo path — an instance method because
         the table size is a setting (`llama_settings` `ngram_table`, default
-        Q8_0; both file names are verified against the repository's file
-        list). An invalid value falls back to the default."""
+        BF16, the model card's recommendation; both file names are verified
+        against the repository's file list). An invalid value falls back to
+        the default."""
         table = self.llama_settings.get('ngram_table')
         if table not in QWEN4_NGRAM_TABLES:
             table = DEFAULT_LLAMA_SETTINGS['ngram_table']

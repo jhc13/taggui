@@ -371,9 +371,9 @@ the app finds it automatically; you can also point `File` -> `Settings` ->
 `llama-server binary path` at your own build from December 2026 or newer.
 Its model files download automatically on first use, including its large
 **n-gram table** — pick its size in the model's settings (`N-gram table`:
-`Q8_0`, ~22 GB, the default, or `BF16`, ~41 GB, the model card's
-recommendation). The table is read from disk while captioning, so keep the
-models directory on an SSD.
+`BF16`, ~41 GB, the default, the model card's recommendation, or `Q8_0`,
+~22 GB, the smaller download). The table is read from disk while
+captioning, so keep the models directory on an SSD.
 
 TagGUI also supports tagger models, which generate a list of tags (rather than
 a free-form caption) for each image: the [WD Tagger family](https://huggingface.co/SmilingWolf) and the
@@ -469,7 +469,7 @@ llama.cpp model settings
 | --- | --- |
 | `Enable thinking` | Lets the model think before writing the caption, which can improve the quality but is slower and uses more of the context. The model's reasoning is shown in the Auto-Captioner console and stripped from the saved caption automatically. (Qwen 4 has no separate switch — its `Reasoning effort` includes `off`, which turns thinking off.) |
 | `Reasoning effort` (Qwen models only) | How much the model thinks before writing the caption. Qwen 3.8: `xhigh` (the default), `medium`, or `low` — only while `Enable thinking` is on. Qwen 4: `xhigh`, `high` (the default), `low`, or `off` (no thinking block) — for this model the row is the only thinking control. |
-| `N-gram table` (Qwen 4 only) | The size of the model's n-gram embedding table, downloaded next to the model as its second file: `Q8_0` (~22 GB, the default) or `BF16` (~41 GB, the model card's recommendation). The table is read from disk while captioning, so keep the models directory on a fast drive. Changing the choice re-links the table the next time the model loads. |
+| `N-gram table` (Qwen 4 only) | The size of the model's n-gram embedding table, downloaded next to the model as its second file: `BF16` (~41 GB, the default, the model card's recommendation) or `Q8_0` (~22 GB, the smaller download). The table is read from disk while captioning, so keep the models directory on a fast drive. Changing the choice re-links the table the next time the model loads. |
 | `Seed` (advanced) | The seed for the random number generator: use `-1` for a random seed, or a fixed number to get the same caption for the same image and settings. |
 | `Maximum tokens` (advanced) | The maximum number of tokens the model may generate for a caption. |
 | `Temperature` (advanced) | How much the model varies its word choices: lower values are more deterministic, higher values more creative. |

@@ -1413,10 +1413,10 @@ AutoCaptioningModel (ABC; auto_captioning_model.py)
   (`...-00002-of-00002.gguf`): the download path links the chosen size
   there (`ensure_second_shard`, never copied — a symlink where allowed, a
   hard link where Windows denies the symlink privilege — the
-  `llama_ngram_table` setting, Q8_0 default ~22 GB or BF16 ~41 GB the card
-  recommends; a changed choice re-links the table — `ngram_table` joins
-  `_config_signature`, so the change spawns a fresh worker whose load
-  re-links it, instead of the reuse path leaving the running server on the
+  `llama_ngram_table` setting, BF16 default ~41 GB the card recommends or
+  Q8_0 ~22 GB the smaller download; a changed choice re-links the table —
+  `ngram_table` joins `_config_signature`, so the change spawns a fresh
+  worker whose load re-links it, instead of the reuse path leaving the running
   old table); local mode expects the already-renamed file (LM Studio's
   documented flow — a placed real file at the target is never touched). The
   image-token budget (`--image-min-tokens 1024 --image-max-tokens 4096`) is
@@ -1917,9 +1917,9 @@ outrun the model.
   Linux, `c_ulong` is 8 bytes on Linux (LP64) and would corrupt the
   layout there. macOS has neither protection — a worker killed there can
   orphan the server holding the model's memory. The model download is
-  tens of GB (shard 1 + mmproj + the chosen n-gram table — ~22 GB at
-  Q8_0, ~41 GB at BF16 — into the app's models directory); the table is
-  **linked** as the model's second shard, never copied. Live
+  tens of GB (shard 1 + mmproj + the chosen n-gram table — ~41 GB at
+  the default BF16, ~22 GB at Q8_0 — into the app's models directory);
+  the table is **linked** as the model's second shard, never copied. Live
   verification of the model itself is still pending (the harness
   llama-server holds the GPU — see
   `dev_local/qwen4_captioning_model_plan.md` §6), including the effort

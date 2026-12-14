@@ -55,13 +55,14 @@ def test_qwen4_reasoning_efforts_differ_from_qwen_3_8():
 def test_the_qwen4_ngram_table_choices():
     # The Hub file names are verified against the repository's file list;
     # the model card keeps both under `ngram/` ("Either one serves every
-    # build"). Q8_0 (the smaller download) is the default.
+    # build"). BF16 (the model card's recommendation) is the default;
+    # Q8_0 is the smaller download.
     assert NGRAM_TABLE_NAMES == ['Q8_0', 'BF16']
     assert QWEN4_NGRAM_TABLES == {
         'Q8_0': 'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf',
         'BF16': 'ngram/Qwen4-35B-A3B-ngram-BF16.gguf',
     }
-    assert DEFAULT_LLAMA_SETTINGS['ngram_table'] == 'Q8_0'
+    assert DEFAULT_LLAMA_SETTINGS['ngram_table'] == 'BF16'
     assert DEFAULT_LLAMA_SETTINGS['ngram_table'] in NGRAM_TABLE_NAMES
 
 

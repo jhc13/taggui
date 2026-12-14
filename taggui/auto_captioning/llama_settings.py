@@ -58,8 +58,9 @@ UNKNOWN_GPU_LAYERS_MAX = 256
 # box items) maps to the Hub file the download path links as the model's
 # second shard. Both names are verified against the repository's file
 # list; the model card keeps both under `ngram/` and says "Either one
-# serves every build". Q8_0 is the default — the smaller download
-# (~22 GB vs ~41 GB at BF16), not benchmarked by the card.
+# serves every build". BF16 is the default — the model card's
+# recommendation (~41 GB); Q8_0 is the smaller download (~22 GB), not
+# benchmarked by the card.
 QWEN4_NGRAM_TABLES: dict[str, str] = {
     'Q8_0': 'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf',
     'BF16': 'ngram/Qwen4-35B-A3B-ngram-BF16.gguf',
@@ -82,8 +83,8 @@ DEFAULT_LLAMA_SETTINGS: dict = {
     'reasoning_effort': 'xhigh',
     # The Qwen4 n-gram table size (its model class hook is the only
     # reader — the other llama models have no n-gram table, so the key
-    # is inert for them).
-    'ngram_table': 'Q8_0',
+    # is inert for them). BF16 is the model card's recommendation.
+    'ngram_table': 'BF16',
 }
 
 # Per-model defaults: `n_ctx` (the context size the model used to be

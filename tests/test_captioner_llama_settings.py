@@ -392,7 +392,7 @@ def test_get_caption_settings_llama_section_defaults(make_captioner_form):
         'kv_cache_type': 'Q8_0',
         'enable_thinking': False,
         'reasoning_effort': 'xhigh',
-        'ngram_table': 'Q8_0',
+        'ngram_table': 'BF16',
     }
 
 
@@ -407,7 +407,7 @@ def test_get_caption_settings_llama_section_defaults_for_qwen4(
         'kv_cache_type': 'Q8_0',
         'enable_thinking': False,
         'reasoning_effort': 'high',
-        'ngram_table': 'Q8_0',
+        'ngram_table': 'BF16',
     }
 
 
@@ -434,24 +434,24 @@ def test_get_caption_settings_carries_the_llama_section(
 # --- The n-gram table choice -----------------------------------------------------
 
 
-def test_the_ngram_row_offers_both_sizes_with_q8_0_first(
+def test_the_ngram_row_offers_both_sizes_with_bf16_the_default(
         make_captioner_form):
     form = make_captioner_form()
     combo_box = form.ngram_table_combo_box
     assert [combo_box.itemText(i) for i in range(combo_box.count())] == \
         ['Q8_0', 'BF16']
-    # The default is the smaller download.
-    assert combo_box.currentText() == 'Q8_0'
+    # The default is the model card's recommendation.
+    assert combo_box.currentText() == 'BF16'
 
 
 def test_the_ngram_choice_is_persisted_and_restored(make_captioner_form,
                                                     settings):
     form = make_captioner_form()
-    form.ngram_table_combo_box.setCurrentText('BF16')
-    assert settings.value('llama_ngram_table', type=str) == 'BF16'
-    # A second form reads the choice back.
+    form.ngram_table_combo_box.setCurrentText('Q8_0')
+    assert settings.value('llama_ngram_table', type=str) == 'Q8_0'
+    # A second form reads the choice back (it is not the default).
     other = make_captioner_form()
-    assert other.ngram_table_combo_box.currentText() == 'BF16'
+    assert other.ngram_table_combo_box.currentText() == 'Q8_0'
 
 
 # --- Group-set agreement ---------------------------------------------------------

@@ -691,17 +691,17 @@ class TestQwen4Class:
 
     def test_the_ngram_table_follows_the_size_choice(self):
         # The table size is a setting (`llama_settings` `ngram_table`):
-        # the default is the smaller Q8_0 download, BF16 is the model
-        # card's recommendation, and an invalid value falls back to the
+        # the default is BF16, the model card's recommendation, Q8_0 is
+        # the smaller download, and an invalid value falls back to the
         # default (both file names are verified against the file list).
         assert _make_model().get_ngram_file_name() == \
-            'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf'
+            'ngram/Qwen4-35B-A3B-ngram-BF16.gguf'
         assert _make_model(
-            llama_settings={'ngram_table': 'BF16'}).get_ngram_file_name() \
-            == 'ngram/Qwen4-35B-A3B-ngram-BF16.gguf'
+            llama_settings={'ngram_table': 'Q8_0'}).get_ngram_file_name() \
+            == 'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf'
         assert _make_model(
             llama_settings={'ngram_table': 'Q4_0'}).get_ngram_file_name() \
-            == 'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf'
+            == 'ngram/Qwen4-35B-A3B-ngram-BF16.gguf'
 
     def test_the_thinking_block_token_is_the_shared_qwen_one(self):
         assert Qwen4.thinking_end_token == QWEN_THINKING_END_TOKEN
@@ -738,7 +738,7 @@ class TestModelInstance:
         assert model.repeat_penalty == 1.0
         assert model.seed == 0
         assert model.enable_thinking is False
-        assert model.llama_settings['ngram_table'] == 'Q8_0'
+        assert model.llama_settings['ngram_table'] == 'BF16'
         assert model.server_process is None
 
     def test_the_request_fields_carry_the_effort_body_field(self):
