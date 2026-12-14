@@ -1,9 +1,12 @@
-from auto_captioning.llama_captioning_model import LlamaCaptioningModel
+from auto_captioning.llama_server_captioning_model import \
+    LlamaServerCaptioningModel
 from auto_captioning.settings_group import QWEN38_GROUPS, SettingGroup
 
 
-class Qwen38(LlamaCaptioningModel):
-    """Qwen 3.8 27B uncensored (HauhauCS Aggressive) image captioning model."""
+class Qwen38(LlamaServerCaptioningModel):
+    """Qwen 3.8 27B uncensored (HauhauCS Aggressive) image captioning
+    model, run through a `llama-server` subprocess (see the module
+    docstring of `llama_server_captioning_model.py`)."""
 
     # The Qwen 3.8 chat template takes a `reasoning_effort` variable
     # (`xhigh` / `medium` / `low`, read while thinking is on).
@@ -12,8 +15,19 @@ class Qwen38(LlamaCaptioningModel):
     # With thinking on the model writes its reasoning block, then the
     # caption; the token that closes the block is rendered as literal
     # text in the completion, so `generate_caption` keeps only the text
-    # after its last occurrence.
-    thinking_end_token = '</think>'
+    # after its last occurrence. Built from parts like the shared
+    # constant in `llama_settings.py`: the raw marker collides with the
+    # markup the tooling around this repo processes (AGENTS.md), so no
+    # file carries it literally.
+    thinking_end_token = '<' + '/think' + '>'
+
+    # The image-token ceiling for large images: up to 4096 tokens
+    # (~2048x2048) keeps full detail instead of the mmproj default cap
+    # (2116 tokens, ~1472x1472). The 8192 context fits the worst case
+    # (4096 image tokens + prompt + generation). No min floor — small
+    # images stay native (upscaling adds interpolated pixels and
+    # prefill cost, not detail). The base class declares no budget.
+    image_max_tokens = 4096
 
     @classmethod
     def get_setting_groups(cls) -> set[SettingGroup]:

@@ -1,25 +1,20 @@
 """
-The llama.cpp backend's model-load and thinking settings, as plain data.
+The llama.cpp captioning models' load and thinking settings, as plain
+data.
 
 The settings form (`widgets/auto_captioner.py`, imported at app startup)
-and the llama model classes both need the KV-cache type mapping, the
-per-model defaults and the chat-template variables, but only the model
-classes may import `llama_cpp` (the lazy-startup invariant, see
-`auto_captioning/models_list.py`). This module is pure Python, so it can
-be imported from anywhere — including the settings form — and unit-tested
-headless.
+and the `llama-server` backend (`llama_server_captioning_model.py`) both
+need the KV-cache type names, the per-model defaults and the
+chat-template variables. The module is pure Python (no heavy imports —
+the lazy-startup invariant, see `auto_captioning/models_list.py`), so it
+can be imported from anywhere — including the settings form — and
+unit-tested headless.
 """
-# The KV cache quantization options and their `ggml_type` values (the
-# `type_k` / `type_v` arguments of `llama_cpp.Llama.__init__`; see the
-# `ggml_type` enum documented in `llama_cpp/llama.py`). The quantized
-# types require `flash_attn`, which the app always enables.
-KV_CACHE_TYPES: dict[str, int] = {
-    'F16': 1,
-    'Q4_0': 2,
-    'Q5_1': 7,
-    'Q8_0': 8,
-}
-KV_CACHE_TYPE_NAMES: list[str] = list(KV_CACHE_TYPES)
+# The KV cache quantization options: the server's `--cache-type-k` /
+# `--cache-type-v` values are these names lowercased (the form combo and
+# `build_server_args` both use them). The quantized types require flash
+# attention, which the server backend always enables.
+KV_CACHE_TYPE_NAMES: list[str] = ['F16', 'Q4_0', 'Q5_1', 'Q8_0']
 
 # The Qwen 3.8 chat template's `reasoning_effort` values — the template
 # raises on anything else. Deliberately NOT the OpenAI low/medium/high
@@ -43,10 +38,9 @@ QWEN4_DEFAULT_REASONING_EFFORT = 'high'
 # share it (verified against the Qwen 4 chat template); the tokenizer
 # renders it as literal text in completions, so the thinking block is
 # split at its last occurrence. `models/qwen_3_8.py` carries the same
-# token as a literal. Built from parts so no file contains the raw
-# marker (it collides with markup that the tooling around this repo
-# processes — the same reason `tests/test_llama_settings.py` builds it
-# from parts).
+# token, also built from parts — never write the raw marker literally
+# (it collides with markup that the tooling around this repo processes;
+# the same reason `tests/test_llama_settings.py` builds it from parts).
 QWEN_THINKING_END_TOKEN = '<' + '/think' + '>'
 
 # The GPU-layers spin box's maximum for a llama model whose layer count
@@ -129,9 +123,8 @@ def get_llama_defaults(model_id: str) -> dict:
     Mirrors `models_list.get_model_class`'s dispatch for the llama
     models (same substring matching, same precedence) but returns plain
     values, so the settings form can apply them without importing a model
-    class (which would load `llama_cpp`). An id the app does not know
-    gets the safe fallback and a `None` layer count — the form then uses
-    `UNKNOWN_GPU_LAYERS_MAX`."""
+    class. An id the app does not know gets the safe fallback and a
+    `None` layer count — the form then uses `UNKNOWN_GPU_LAYERS_MAX`."""
     lowercase_model_id = model_id.lower()
     if 'gemma-4-31b' in lowercase_model_id:
         return dict(_GEMMA4_DEFAULTS)
@@ -177,28 +170,6 @@ def resolve_reasoning_effort(llama_settings: dict, model_id: str) -> str:
     if effort not in get_reasoning_efforts(model_id):
         effort = get_reasoning_effort_default(model_id)
     return effort
-
-
-def build_llama_kwargs(llama_settings: dict) -> dict:
-    """The `Llama` constructor keyword arguments for `llama_settings`
-    (the context size, the GPU-layer offload and the KV cache
-    quantization)."""
-    kv_cache_type = llama_settings.get('kv_cache_type')
-    if kv_cache_type not in KV_CACHE_TYPES:
-        kv_cache_type = DEFAULT_LLAMA_SETTINGS['kv_cache_type']
-    ggml_type = KV_CACHE_TYPES[kv_cache_type]
-    return {
-        'n_ctx': int(llama_settings.get('n_ctx',
-                                        DEFAULT_LLAMA_SETTINGS['n_ctx'])),
-        'n_gpu_layers': int(llama_settings.get(
-            'n_gpu_layers', DEFAULT_LLAMA_SETTINGS['n_gpu_layers'])),
-        # The quantized KV cache types require flash attention; the app
-        # always enables it.
-        'flash_attn': True,
-        'verbose': False,
-        'type_k': ggml_type,
-        'type_v': ggml_type,
-    }
 
 
 def build_template_variables(llama_settings: dict,

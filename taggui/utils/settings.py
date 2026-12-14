@@ -42,8 +42,8 @@ DEFAULT_SETTINGS = {
     'variant_grid_overlay_font_size': 10,
     'variant_grid_overlay_transparency': 55,
     'models_directory_path': '',
-    # Path to the llama-server executable used by the models that run through
-    # it (Qwen4; see `auto_captioning/llama_server_captioning_model.py`).
+    # Path to the llama-server executable the llama.cpp captioning models
+    # run through (see `auto_captioning/llama_server_captioning_model.py`).
     # Empty means "llama-server" on the PATH. Needs a llama.cpp build from
     # December 2026 or newer (when Qwen4 support landed in llama.cpp).
     'llama_server_path': '',

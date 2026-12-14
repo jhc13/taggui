@@ -1,21 +1,19 @@
 """
 The llama-server captioning backend: runs a GGUF vision model in a
 `llama-server` subprocess and talks to it over loopback HTTP
-(`/v1/chat/completions`).
+(`/v1/chat/completions`). All three llama.cpp captioning models (Gemma 4,
+Qwen 3.8, Qwen4) run through this backend — the server binary exposes
+every flag they need (the image-token budget, per-request thinking
+control — chat-template variables or a top-level `reasoning_effort` body
+field, see `get_thinking_fields`, ...).
 
-Why a server subprocess instead of the in-process `llama_cpp` library
-(`llama_captioning_model.py`): no released llama-cpp-python version
-supports the Qwen4 architecture (merged into llama.cpp on 2026-12-03;
-llama-cpp-python 0.3.38 — the latest release — predates it and ships no
-CUDA wheels at all), while the `llama-server` binary exposes every flag
-the model needs (the image-token budget, per-request thinking control —
-chat-template variables or a top-level `reasoning_effort` body field, see
-`get_thinking_fields`, ...). The repo's worker-subprocess architecture
-absorbs the server without changes to `ModelSubprocessManager` or
-`CaptioningThread`: this module must never import `llama_cpp` (the
-lazy-startup invariant, see `auto_captioning/models_list.py`), and the one
-heavy dependency (`huggingface_hub`, download path only) is imported
-inside the download function.
+The repo's worker-subprocess architecture absorbs the server without
+changes to `ModelSubprocessManager` or `CaptioningThread`: the model
+classes run inside the worker and talk HTTP to the server it starts. This
+module imports no heavy libraries (the server binary is a separate
+process — the lazy-startup invariant, see `auto_captioning/models_list.py`),
+and its one heavy dependency (`huggingface_hub`, download path only) is
+imported inside the download function.
 
 The model files must sit with the n-gram table as the model's second
 shard for Qwen4-style models (see `ensure_second_shard`); llama.cpp loads
@@ -33,21 +31,10 @@ it. The binary is resolved in this order: the `llama_server_path`
 setting, the managed `bin/llama.cpp` folder (`install.py` downloads it —
 searched through the repo-root `llama_runtime` module, loaded by file
 location), then the PATH; the build number is verified against the
-minimum (Qwen4 support) before the server is launched. The server dies
-with the worker even when the worker is killed: Linux via
+minimum (when Qwen4 support landed) before the server is launched. The
+server dies with the worker even when the worker is killed: Linux via
 `PR_SET_PDEATHSIG`, Windows via a kill-on-close job object (best effort,
 unverified on a real machine); macOS has neither (see AGENTS.md).
-
-TODO: switch the Qwen4 model back to the in-process `llama_cpp` backend
-once a llama-cpp-python release with Qwen4 support ships CUDA wheels —
-other users would not need the llama-server binary then. The switch is:
-make `models/qwen_4.py` a `LlamaCaptioningModel` subclass (like
-`models/qwen_3_8.py`), keep the download step that places the n-gram table
-as the model's second shard, and set the mtmd context's
-`image_min_tokens` / `image_max_tokens` through an `MTMDChatHandler`
-override (the fields exist in `llama_cpp.mtmd_cpp.mtmd_context_params` but
-`MTMDChatHandler._init_mtmd_context` never sets them). Until then this
-backend needs a llama.cpp build from December 2026 or newer.
 """
 import ctypes
 import json
@@ -69,7 +56,7 @@ from types import ModuleType
 from auto_captioning.auto_captioning_model import AutoCaptioningModel
 from auto_captioning.image_utils import build_caption_messages
 from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
-                                            KV_CACHE_TYPES,
+                                            KV_CACHE_TYPE_NAMES,
                                             build_template_variables,
                                             get_llama_settings,
                                             get_reasoning_efforts,
@@ -211,12 +198,12 @@ def resolve_server_binary(configured_path: str,
     if found:
         return found, None
     return None, (
-        'No llama-server binary found. This model runs through '
-        'llama-server: run install.py (the repo root) to download the '
-        'pinned llama.cpp build, or put a llama.cpp build from December '
-        '2026 or newer (that is when Qwen4 support landed) on your PATH, '
-        'or set the binary path in the Settings dialog ("llama-server '
-        'binary path").')
+        'No llama-server binary found. The llama.cpp captioning models '
+        'run through llama-server: run install.py (the repo root) to '
+        'download the pinned llama.cpp build, or put a llama.cpp build '
+        'from December 2026 or newer (that is when Qwen4 support landed) '
+        'on your PATH, or set the binary path in the Settings dialog '
+        '("llama-server binary path").')
 
 
 @lru_cache(maxsize=1)
@@ -408,24 +395,25 @@ def ensure_second_shard(model_path: Path, ngram_path: Path,
 
 
 def build_server_args(model_path: str, mmproj_path: str | None, port: int,
-                      llama_settings: dict, image_min_tokens: int,
-                      image_max_tokens: int,
+                      llama_settings: dict, image_min_tokens: int | None,
+                      image_max_tokens: int | None,
                       api_key: str | None = None) -> list[str]:
     """The `llama-server` command-line arguments for the current settings.
 
     Pure function (testable). The KV cache type names map to the server's
     `--cache-type-k`/`--cache-type-v` values (lowercased); the GPU-layer
     setting's −1 "All" maps to the server's `all`. Flash attention is always
-    on (the quantized KV cache types require it — the same rule as
-    `llama_settings.build_llama_kwargs`). The thinking settings are
+    on (the quantized KV cache types require it). The thinking settings are
     deliberately NOT here: they are per-request body fields (see
     `get_thinking_fields`), so changing them does not restart the server.
-    The image-token budget is a class constant for now. The API key (when
-    set) is passed as `--api-key` — the flag is verified against the pinned
+    The image-token flags are passed individually when the model class sets
+    them (the base declares none; `None` → omitted — the server reads the
+    mmproj metadata defaults for that value). The API key (when set) is
+    passed as `--api-key` — the flag is verified against the pinned
     build's `--help`.
     """
     kv_cache_type = llama_settings.get('kv_cache_type')
-    if kv_cache_type not in KV_CACHE_TYPES:
+    if kv_cache_type not in KV_CACHE_TYPE_NAMES:
         kv_cache_type = DEFAULT_LLAMA_SETTINGS['kv_cache_type']
     n_gpu_layers = int(llama_settings.get(
         'n_gpu_layers', DEFAULT_LLAMA_SETTINGS['n_gpu_layers']))
@@ -443,9 +431,14 @@ def build_server_args(model_path: str, mmproj_path: str | None, port: int,
         '--cache-type-k', kv_cache_type.lower(),
         '--cache-type-v', kv_cache_type.lower(),
         '--flash-attn', 'on',
-        '--image-min-tokens', str(image_min_tokens),
-        '--image-max-tokens', str(image_max_tokens),
     ]
+    # Each flag is passed independently when the model sets it — a model
+    # may set only the max (the common case: the ceiling keeps large
+    # images at full detail, the floor stays at the server default).
+    if image_min_tokens is not None:
+        args += ['--image-min-tokens', str(image_min_tokens)]
+    if image_max_tokens is not None:
+        args += ['--image-max-tokens', str(image_max_tokens)]
     if api_key:
         args += ['--api-key', api_key]
     return args
@@ -470,11 +463,9 @@ def split_server_response(response: dict, thinking_end_token: str | None,
     The server extracts the model's thinking block into
     `message.reasoning_content` when its reasoning parser recognizes the
     template; otherwise the raw content contains the block and it is split
-    at the block's end token — the same split the in-process backend does
-    (`split_thinking_block`). The notes mirror
-    `LlamaCaptioningModel.generate_caption`: an empty caption with thinking
-    on means the generation was likely cut off; a missing end token means
-    the saved caption may contain reasoning text.
+    at the block's end token (`split_thinking_block`). The notes: an empty
+    caption with thinking on means the generation was likely cut off; a
+    missing end token means the saved caption may contain reasoning text.
     """
     choice = response['choices'][0]
     message = choice.get('message') or {}
@@ -500,12 +491,11 @@ def split_server_response(response: dict, thinking_end_token: str | None,
 class LlamaServerCaptioningModel(AutoCaptioningModel):
     """Base for captioning models run through a `llama-server` subprocess.
 
-    The model class hooks mirror `LlamaCaptioningModel`'s (repo id, model /
-    vision / n-gram file names), so a concrete model looks like the
-    in-process ones; the loading path differs (server lifecycle + HTTP
-    instead of the `llama_cpp` library). The load settings
-    (`n_ctx`, `n_gpu_layers`, `kv_cache_type`) are server flags: changing
-    them restarts the worker through
+    The model class hooks (repo id, model / vision / n-gram file names,
+    the thinking token, the effort support) are what a concrete model
+    overrides; the loading path is the server lifecycle + HTTP. The load
+    settings (`n_ctx`, `n_gpu_layers`, `kv_cache_type`) are server flags:
+    changing them restarts the worker through
     `model_subprocess_manager._config_signature` (which already covers
     them). The thinking control is per-request (`get_thinking_fields`):
     chat-template variables by default, or a model-specific body field.
@@ -521,11 +511,11 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
     # answer after it; it is only a post-hoc split point.
     thinking_end_token: str | None = None
 
-    # The image-token budget the server is started with (better image
-    # processing). Class constants for now; settings in a future version
-    # (they would then have to join `_config_signature`).
-    image_min_tokens: int = 1024
-    image_max_tokens: int = 4096
+    # The image-token budget (`--image-min-tokens`/`--image-max-tokens`) is
+    # deliberately not declared here — a model that needs a ceiling sets
+    # it (Qwen4 and Qwen 3.8 do), and the start-up call resolves each
+    # value with `getattr`. A model without one runs with the server's
+    # mmproj metadata defaults (the old in-process behavior).
 
     def __init__(self,
                   worker_context: WorkerContext,
@@ -755,18 +745,22 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
             # problem is normally already reported; this is the guard for
             # any other call path.
             raise RuntimeError(problem)
-        # The build must support the model (Qwen4) — verified before the
-        # server is launched, with an actionable error otherwise.
+        # The build must support the model (the minimum is when Qwen4
+        # support landed) — verified before the server is launched, with
+        # an actionable error otherwise.
         check_server_build(server_path)
         paths = self._resolve_model_files()
         port = find_free_port()
         # A random key per server start: the server binds loopback only, but
         # the key keeps other local processes from driving it.
         self.api_key = secrets.token_urlsafe(32)
+        # The budget is model-specific: the base class declares none, so
+        # resolve each value only if this model sets it (Qwen4/Qwen 3.8
+        # set the max; Gemma 4 sets neither).
         args = build_server_args(paths['model'], paths['mmproj'], port,
                                  self.llama_settings,
-                                 self.image_min_tokens,
-                                 self.image_max_tokens,
+                                 getattr(self, 'image_min_tokens', None),
+                                 getattr(self, 'image_max_tokens', None),
                                  api_key=self.api_key)
         self.server_url = f'http://127.0.0.1:{port}'
         self._start_server(server_path, args)
@@ -910,10 +904,9 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
         response = self._post_json('/v1/chat/completions', payload)
         thinking, caption, note = split_server_response(
             response, self.thinking_end_token, self.thinking_enabled())
-        # Mirror `LlamaCaptioningModel.generate_caption` so that
-        # `Remove tag separators in caption` is honored: replace the tag
-        # separator with a space so the caption is kept as a single
-        # free-form tag.
+        # The `Remove tag separators in caption` setting is honored:
+        # replace the tag separator with a space so the caption is kept
+        # as a single free-form tag.
         if self.remove_tag_separators:
             caption = caption.replace(self.context.tag_separator, ' ').strip()
         console_output = '\n\n'.join(

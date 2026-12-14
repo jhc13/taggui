@@ -1,5 +1,5 @@
 """
-Managed llama.cpp runtime for the Qwen4 captioning backend.
+Managed llama.cpp runtime for the llama.cpp captioning models.
 
 Downloads, verifies and locates the pinned prebuilt `llama-server`
 binaries (ggml-org/llama.cpp releases) that the backend runs as a

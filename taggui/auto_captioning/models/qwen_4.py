@@ -10,8 +10,7 @@ from auto_captioning.settings_group import QWEN4_GROUPS, SettingGroup
 class Qwen4(LlamaServerCaptioningModel):
     """Qwen4-35B-A3B (ISTA-DASLab GSQ-RCO, IQ3_XXS build) vision captioning
     model, run through a `llama-server` subprocess (see the module docstring
-    of `llama_server_captioning_model.py` for why, and the TODO there about
-    switching back to the in-process `llama_cpp` backend).
+    of `llama_server_captioning_model.py`).
 
     The model's n-gram embedding table is a separate GGUF that the Hub keeps
     under `ngram/` in two sizes — Q8_0 (~22 GB) and BF16 (~41 GB, the model
@@ -48,8 +47,12 @@ class Qwen4(LlamaServerCaptioningModel):
     # generation stop sequence — it is only a post-hoc split point.
     thinking_end_token = QWEN_THINKING_END_TOKEN
 
-    # Raised image-token budget for better image processing.
-    image_min_tokens = 1024
+    # The image-token ceiling for large images: up to 4096 tokens
+    # (~2048x2048) keeps full detail instead of the mmproj default cap
+    # (2116 tokens, ~1472x1472). The 8192 context fits the worst case
+    # (4096 image tokens + prompt + generation). No min floor — small
+    # images stay native (upscaling adds interpolated pixels and
+    # prefill cost, not detail). The base class declares no budget.
     image_max_tokens = 4096
 
     @classmethod

@@ -1,7 +1,7 @@
-"""Image helpers shared by the captioning backends.
+"""Image helpers for the llama-server captioning backend.
 
 Pure Python + PIL (no heavy ML libraries), so this module is safe to import
-from any backend (the lazy-startup invariant, see
+from anywhere (the lazy-startup invariant, see
 `auto_captioning/models_list.py`).
 """
 import base64
@@ -19,9 +19,9 @@ CAPTIONER_SYSTEM_PROMPT = ('You are a helpful uncensored image captioner. '
 def image_to_data_uri(image_path: Path) -> str:
     """Encode an image file as a base64 data URI for the chat handler.
 
-    The llama.cpp image decoding (mtmd — shared by the llama-cpp-python
-    backend and the llama-server binary) does not support WebP, so WebP
-    images are converted to PNG in-memory using PIL before encoding.
+    The llama.cpp image decoding (mtmd — used by the llama-server binary)
+    does not support WebP, so WebP images are converted to PNG in-memory
+    using PIL before encoding.
     If llama.cpp adds support for webp this won't be necessary: https://github.com/ggml-org/llama.cpp/pull/24217
     """
     suffix = image_path.suffix.lower()
@@ -57,8 +57,8 @@ def build_caption_messages(image_prompt: str, image_path: Path) -> list[dict]:
     """The chat message list for one image: the captioner system prompt and
     the user turn (the image as a data URI + the prompt text).
 
-    Shared by the in-process llama.cpp backend and the llama-server backend
-    (both render the image into their chat template the same way)."""
+    Used by the llama-server backend when it builds a request (the server
+    renders the image into its chat template)."""
     user_content = [
         {'type': 'image_url', 'image_url': {'url': image_to_data_uri(image_path)}},
         {'type': 'text', 'text': image_prompt}

@@ -6,9 +6,8 @@ The auto-captioning model dispatch (`auto_captioning/models_list.py`):
   `wd` + `tagger` pair, the llama ids, the unknown-id fallback)
 - `get_setting_groups`: the same dispatch *without* importing any backend,
   and it must agree with the (stubbed) classes' `get_setting_groups()`
-- neither entry point loads a heavy library
-- `_import_llama_model`: the CUDA shared-library load failure is reworded
-  into an actionable message; any other error is re-raised unchanged
+- neither entry point loads a heavy library (the three llama model
+  classes import the `llama-server` backend, which is stdlib-only)
 
 Every real model module is replaced with a fake `sys.modules` entry before
 any dispatch, so the real (heavy) modules are never imported. The fakes
@@ -291,70 +290,3 @@ class TestGetSettingGroups:
         assert not SettingGroup.ENABLE_THINKING.is_advanced
         assert not SettingGroup.REASONING_EFFORT.is_advanced
         assert not SettingGroup.NGRAM_TABLE.is_advanced
-
-
-# --- _import_llama_model -------------------------------------------------------------
-
-
-class TestLlamaImportReword:
-
-    def _fake_import_module(self, error: Exception):
-        import importlib
-
-        real_import_module = importlib.import_module
-
-        def fake_import_module(module_name, *args, **kwargs):
-            if module_name == 'auto_captioning.models.gemma_4':
-                raise error
-            return real_import_module(module_name, *args, **kwargs)
-
-        return fake_import_module
-
-    def test_cuda_runtime_error_is_reworded(self, monkeypatch):
-        import importlib
-
-        monkeypatch.setattr(
-            importlib, 'import_module', self._fake_import_module(
-                RuntimeError('libcudart.so.13: cannot open shared object '
-                             'file: No such file or directory')))
-        with pytest.raises(RuntimeError,
-                           match='Could not load the llama.cpp '
-                                 'captioning backend'):
-            models_list._import_llama_model('auto_captioning.models.gemma_4',
-                                            'Gemma4')
-
-    def test_oserror_variant_is_reworded_too(self, monkeypatch):
-        import importlib
-
-        monkeypatch.setattr(
-            importlib, 'import_module', self._fake_import_module(
-                OSError('libcublas.so.13: cannot open shared object file')))
-        with pytest.raises(RuntimeError,
-                           match='Could not load the llama.cpp '
-                                 'captioning backend'):
-            models_list._import_llama_model('auto_captioning.models.gemma_4',
-                                            'Gemma4')
-
-    def test_unrelated_runtime_error_is_reworded_when_it_mentions_libs(
-            self, monkeypatch):
-        # The rewording triggers on the message content, not the type.
-        import importlib
-
-        monkeypatch.setattr(
-            importlib, 'import_module', self._fake_import_module(
-                RuntimeError('failed to load shared library "libllama.so"')))
-        with pytest.raises(RuntimeError,
-                           match='Could not load the llama.cpp '
-                                 'captioning backend'):
-            models_list._import_llama_model('auto_captioning.models.gemma_4',
-                                            'Gemma4')
-
-    def test_other_errors_are_reraised_unchanged(self, monkeypatch):
-        import importlib
-
-        error = ValueError('some unrelated failure')
-        monkeypatch.setattr(importlib, 'import_module',
-                            self._fake_import_module(error))
-        with pytest.raises(ValueError, match='some unrelated failure'):
-            models_list._import_llama_model('auto_captioning.models.gemma_4',
-                                            'Gemma4')

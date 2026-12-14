@@ -1,8 +1,11 @@
-from auto_captioning.llama_captioning_model import LlamaCaptioningModel
+from auto_captioning.llama_server_captioning_model import \
+    LlamaServerCaptioningModel
 
 
-class Gemma4(LlamaCaptioningModel):
-    """Gemma 4 31B uncensored (Heretic) image captioning model."""
+class Gemma4(LlamaServerCaptioningModel):
+    """Gemma 4 31B uncensored (Heretic) image captioning model, run
+    through a `llama-server` subprocess (see the module docstring of
+    `llama_server_captioning_model.py`)."""
 
     # With thinking on the model writes its reasoning in a
     # `<|channel>...<channel|>` block (the template's own `strip_thinking`

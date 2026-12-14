@@ -14,7 +14,6 @@ omit =
     # They stay in the HTML report; only the gate omits them.
     auto_captioning/models/*
     auto_captioning/transformers_captioning_model.py
-    auto_captioning/llama_captioning_model.py
     auto_captioning/model_worker.py
 
 [report]

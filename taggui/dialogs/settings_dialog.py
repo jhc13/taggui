@@ -150,16 +150,16 @@ class SettingsDialog(QDialog):
         models_directory_button.setFixedWidth(
             int(models_directory_button.sizeHint().width() * 1.3))
         models_directory_button.clicked.connect(self.set_models_directory_path)
-        # The llama-server executable for the models that run through it
-        # (Qwen4). Read when a model is loaded, so no restart is needed.
+        # The llama-server executable the llama.cpp captioning models run
+        # through. Read when a model is loaded, so no restart is needed.
         self.llama_server_path_line_edit = SettingsLineEdit(
             key='llama_server_path',
             default=DEFAULT_SETTINGS['llama_server_path'])
         self.llama_server_path_line_edit.setMinimumWidth(400)
         self.llama_server_path_line_edit.setClearButtonEnabled(True)
         self.llama_server_path_line_edit.setToolTip(
-            'Path to the llama-server executable used by the models that '
-            'run through it (Qwen4). Empty means "llama-server" on your '
+            'Path to the llama-server executable the llama.cpp captioning '
+            'models run through. Empty means "llama-server" on your '
             'PATH. Needs a llama.cpp build from December 2026 or newer.')
         file_types_line_edit = SettingsLineEdit(
             key='image_list_file_formats',

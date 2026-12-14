@@ -1,20 +1,19 @@
 """
-The llama.cpp backend's load and thinking settings
-(`auto_captioning/llama_settings.py`): the KV cache type mapping, the
-lenient settings reader, the per-model defaults, the `Llama` constructor
-arguments, the chat-template variables and the thinking-block
-splitting. The module is pure Python (no `llama_cpp` import), so these
-tests run headless under the tier-0 import isolation.
+The llama.cpp captioning models' load and thinking settings
+(`auto_captioning/llama_settings.py`): the KV cache type names, the
+lenient settings reader, the per-model defaults, the chat-template
+variables and the thinking-block splitting. The module is pure Python
+(no heavy imports), so these tests run headless under the tier-0 import
+isolation.
 """
 from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
-                                            KV_CACHE_TYPES,
+                                            KV_CACHE_TYPE_NAMES,
                                             NGRAM_TABLE_NAMES,
                                             QWEN4_DEFAULT_REASONING_EFFORT,
                                             QWEN4_NGRAM_TABLES,
                                             QWEN4_REASONING_EFFORTS,
                                             QWEN_THINKING_END_TOKEN,
                                             REASONING_EFFORTS,
-                                            build_llama_kwargs,
                                             build_template_variables,
                                             get_llama_defaults,
                                             get_llama_settings,
@@ -30,10 +29,10 @@ QWEN_END_TOKEN = '<' + '/think' + '>'
 GEMMA_END_TOKEN = '<channel|>'
 
 
-def test_kv_cache_types_are_the_ggml_type_values():
-    # The values `Llama.__init__` takes as `type_k` / `type_v` (the
-    # `ggml_type` enum documented in `llama_cpp/llama.py`).
-    assert KV_CACHE_TYPES == {'F16': 1, 'Q4_0': 2, 'Q5_1': 7, 'Q8_0': 8}
+def test_kv_cache_type_names_are_the_server_options():
+    # The server's `--cache-type-k` / `--cache-type-v` values are these
+    # names lowercased.
+    assert KV_CACHE_TYPE_NAMES == ['F16', 'Q4_0', 'Q5_1', 'Q8_0']
 
 
 def test_reasoning_efforts_are_the_qwen_template_values():
@@ -74,12 +73,25 @@ def test_the_qwen_thinking_end_token_is_the_shared_one():
 
 
 def test_the_qwen_3_8_class_carries_the_same_token():
-    # `models/qwen_3_8.py` carries the token as a literal (untouched);
-    # the shared constant must stay in sync with it. Compared via AST so
-    # the heavy backend module is never imported and no literal is
-    # emitted here.
+    # `models/qwen_3_8.py` carries the token built from parts (the raw
+    # marker collides with the markup the tooling around this repo
+    # processes — the same reason `llama_settings.py` builds it from
+    # parts); the shared constant must stay in sync with it. Compared via
+    # AST so the heavy backend module is never imported.
     import ast
     from pathlib import Path
+
+    def eval_string_node(node):
+        """A string-literal expression: a `Constant`, or an `Add` chain
+        of them (the parts-built form)."""
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left = eval_string_node(node.left)
+            right = eval_string_node(node.right)
+            return None if left is None or right is None else left + right
+        return None
+
     source = (Path(__file__).resolve().parent.parent / 'taggui' /
               'auto_captioning' / 'models' / 'qwen_3_8.py')
     token = None
@@ -88,7 +100,7 @@ def test_the_qwen_3_8_class_carries_the_same_token():
             for target in node.targets:
                 if isinstance(target, ast.Name) \
                         and target.id == 'thinking_end_token':
-                    token = ast.literal_eval(node.value)
+                    token = eval_string_node(node.value)
     assert token == QWEN_THINKING_END_TOKEN
 
 
@@ -233,36 +245,6 @@ class TestReasoningEffortResolution:
         assert resolve_reasoning_effort(
             {}, 'HauhauCS/Qwen3.8-27B-Uncensored') == \
             DEFAULT_LLAMA_SETTINGS['reasoning_effort']
-
-
-class TestBuildLlamaKwargs:
-
-    def test_it_maps_the_settings_to_llama_constructor_kwargs(self):
-        kwargs = build_llama_kwargs({'n_ctx': 16384, 'n_gpu_layers': 12,
-                                     'kv_cache_type': 'Q5_1'})
-        assert kwargs == {'n_ctx': 16384, 'n_gpu_layers': 12,
-                          'flash_attn': True, 'verbose': False,
-                          'type_k': 7, 'type_v': 7}
-
-    def test_missing_keys_use_the_defaults(self):
-        kwargs = build_llama_kwargs({})
-        assert kwargs['n_ctx'] == DEFAULT_LLAMA_SETTINGS['n_ctx']
-        assert kwargs['n_gpu_layers'] == -1
-        # The default KV cache is Q8_0 (ggml type 8) for both caches.
-        assert kwargs['type_k'] == 8
-        assert kwargs['type_v'] == 8
-
-    def test_flash_attn_is_always_on(self):
-        # The quantized KV cache types require it.
-        for name in KV_CACHE_TYPES:
-            assert build_llama_kwargs(
-                {'kv_cache_type': name})['flash_attn'] is True
-
-    def test_an_unknown_kv_cache_type_falls_back_to_the_default(self):
-        kwargs = build_llama_kwargs({'kv_cache_type': 'Q1_K'})
-        assert kwargs['type_k'] == KV_CACHE_TYPES[
-            DEFAULT_LLAMA_SETTINGS['kv_cache_type']]
-        assert kwargs['type_v'] == kwargs['type_k']
 
 
 class TestBuildTemplateVariables:

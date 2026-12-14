@@ -35,7 +35,6 @@ class TransformersCaptioningModel(AutoCaptioningModel):
                  worker_context: WorkerContext,
                  caption_settings: dict):
         super().__init__(worker_context, caption_settings)
-        # TODO: Add device setting option to llama-cpp
         self.device_setting: CaptionDevice = caption_settings['device']
         self.device: torch.device = self._get_device()
         if self.dtype == torch.bfloat16:

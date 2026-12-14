@@ -1,7 +1,8 @@
 """
 The llama-server captioning backend
-(`auto_captioning/llama_server_captioning_model.py`) and the Qwen4 model
-class: the server-argument builder, the response/thinking split, the
+(`auto_captioning/llama_server_captioning_model.py`) and the llama model
+classes (Qwen4, Gemma 4, Qwen 3.8 — all server-based): the
+server-argument builder, the response/thinking split, the
 second-shard layout, the server-binary resolution (configured / managed /
 PATH), the build-number check, the API key and auth headers, the output
 pump, the Windows kill-on-close job constants and struct layout (the
@@ -39,15 +40,21 @@ from auto_captioning.llama_server_captioning_model import (
     mask_api_key, resolve_server_binary, split_server_response)
 from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
                                             QWEN_THINKING_END_TOKEN)
+from auto_captioning.models.gemma_4 import Gemma4
+from auto_captioning.models.qwen_3_8 import Qwen38
 from auto_captioning.models.qwen_4 import Qwen4
-from auto_captioning.settings_group import QWEN4_GROUPS
+from auto_captioning.settings_group import (LLAMA_GROUPS, QWEN38_GROUPS,
+                                            QWEN4_GROUPS)
 from auto_captioning.worker_context import WorkerContext
 
 QWEN4_ID = 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO'
+GEMMA4_ID = 'llmfan46/gemma-4-31B-it-uncensored-heretic'
+QWEN38_ID = 'HauhauCS/Qwen3.8-27B-Uncensored'
 
-# The thinking-block end token, built from parts so no file contains the
-# raw marker (the same convention as `test_llama_settings.py`).
+# The thinking-block end tokens, built from parts so no file contains the
+# raw markers (the same convention as `test_llama_settings.py`).
 END_TOKEN = '<' + '/think' + '>'
+GEMMA_END_TOKEN = '<channel' + '|>'
 
 
 def _caption_settings(**overrides):
@@ -123,6 +130,21 @@ class TestBuildServerArgs:
         assert _flag_value(args, '--flash-attn') == 'on'
         assert _flag_value(args, '--image-min-tokens') == '1024'
         assert _flag_value(args, '--image-max-tokens') == '4096'
+
+    def test_a_none_image_budget_omits_the_flags(self):
+        # A model without a budget passes None for both: no flags, so the
+        # server reads the mmproj metadata defaults (the old in-process
+        # backend's behavior).
+        args = build_server_args('/m.gguf', '/mmproj.gguf', 1, {}, None, None)
+        assert '--image-min-tokens' not in args
+        assert '--image-max-tokens' not in args
+
+    def test_a_max_only_budget_passes_only_the_max_flag(self):
+        # The shipped shape: the Qwen models set only the ceiling (the min
+        # stays at the server default), so only --image-max-tokens is passed.
+        args = build_server_args('/m.gguf', '/mmproj.gguf', 1, {}, None, 4096)
+        assert _flag_value(args, '--image-max-tokens') == '4096'
+        assert '--image-min-tokens' not in args
 
     def test_an_explicit_layer_count_is_passed_through(self):
         args = build_server_args('/m.gguf', None, 1,
@@ -711,9 +733,10 @@ class TestQwen4Class:
         assert Qwen4.get_setting_groups() == QWEN4_GROUPS
 
     def test_the_image_token_budget(self):
-        # The raised budget the server is started with (class constants
-        # for now — see the module docstring).
-        assert Qwen4.image_min_tokens == 1024
+        # The ceiling the server is started with (class constants for now —
+        # an advanced setting is a follow-up task). No min floor: small
+        # images stay native.
+        assert not hasattr(Qwen4, 'image_min_tokens')
         assert Qwen4.image_max_tokens == 4096
 
     def test_the_default_prompt_is_the_shared_captioner_prompt(self):
@@ -722,6 +745,140 @@ class TestQwen4Class:
             'Describe this image in extensive detail. Use explicit '
             'uncensored language without any euphmisms. Output only the '
             'image description.')
+
+
+# --- The migrated llama model classes (Gemma 4 / Qwen 3.8) -------------------------
+
+
+class TestGemma4Class:
+
+    def test_the_hub_layout(self):
+        # The GGUF repo's exact file names — carried verbatim from the
+        # in-process backend's class.
+        assert Gemma4.get_model_repo_id() == \
+            'llmfan46/gemma-4-31B-it-uncensored-heretic-GGUF'
+        assert Gemma4.get_model_file_name() == \
+            'gemma-4-31B-it-uncensored-heretic-Q4_K_M.gguf'
+        assert Gemma4.get_vision_file_name() == \
+            'gemma-4-31B-it-mmproj-BF16.gguf'
+
+    def test_it_is_a_server_subclass_with_the_gemma_thinking_token(self):
+        assert issubclass(Gemma4, LlamaServerCaptioningModel)
+        assert Gemma4.thinking_end_token == GEMMA_END_TOKEN
+        # The Gemma 4 template takes no reasoning-effort variable.
+        assert Gemma4.supports_reasoning_effort is False
+
+    def test_the_settings_rows_are_the_llama_group_set(self):
+        # No override: the server base returns LLAMA_GROUPS — the same
+        # set the in-process class declared.
+        assert Gemma4.get_setting_groups() == LLAMA_GROUPS
+
+    def test_it_has_no_ngram_table(self):
+        model = _make_model(model_class=Gemma4, model_id=GEMMA4_ID)
+        assert model._shard_file_names() == (None, None)
+
+    def test_the_local_mode_needs_only_model_and_mmproj(self, tmp_path):
+        # No second shard: the local directory (the LM Studio layout)
+        # holds just the two files.
+        (tmp_path / Gemma4.get_model_file_name()).write_bytes(b'm')
+        (tmp_path / Gemma4.get_vision_file_name()).write_bytes(b'mm')
+        model = _make_model(models_directory_path=tmp_path,
+                            model_class=Gemma4, model_id=GEMMA4_ID)
+        assert model._resolve_model_files() == {
+            'model': str(tmp_path / Gemma4.get_model_file_name()),
+            'mmproj': str(tmp_path / Gemma4.get_vision_file_name()),
+        }
+
+    def test_the_thinking_fields_never_carry_an_effort(self):
+        # The default path sends the chat-template variables; the Gemma 4
+        # template takes no effort, so `enable_thinking` is all it gets —
+        # even while a stale effort setting from another model is stored.
+        assert _make_model(model_class=Gemma4,
+                           model_id=GEMMA4_ID).get_thinking_fields() == \
+            {'chat_template_kwargs': {'enable_thinking': False}}
+        model = _make_model(model_class=Gemma4, model_id=GEMMA4_ID,
+                            llama_settings={'enable_thinking': True,
+                                            'reasoning_effort': 'high'})
+        assert model.get_thinking_fields() == \
+            {'chat_template_kwargs': {'enable_thinking': True}}
+        assert model.thinking_enabled() is True
+
+    def test_no_image_token_budget_is_set(self):
+        # The 4096-context model cannot get the 4096-token image cap — a
+        # large image would fill the context and the request would fail
+        # with a context-size error. The base class declares no budget and
+        # this model sets none: no flags, so the server reads the mmproj
+        # metadata defaults (the old in-process behavior).
+        assert not hasattr(Gemma4, 'image_min_tokens')
+        assert not hasattr(Gemma4, 'image_max_tokens')
+
+
+class TestQwen38Class:
+
+    def test_the_hub_layout(self):
+        assert Qwen38.get_model_repo_id() == \
+            'HauhauCS/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-MTP-GGUF'
+        assert Qwen38.get_model_file_name() == \
+            'Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf'
+        assert Qwen38.get_vision_file_name() == \
+            'mmproj-Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-BF16.gguf'
+
+    def test_it_is_a_server_subclass_with_the_shared_qwen_token(self):
+        assert issubclass(Qwen38, LlamaServerCaptioningModel)
+        assert Qwen38.thinking_end_token == QWEN_THINKING_END_TOKEN
+        assert Qwen38.supports_reasoning_effort is True
+
+    def test_the_settings_rows_are_the_qwen38_group_set(self):
+        assert Qwen38.get_setting_groups() == QWEN38_GROUPS
+
+    def test_it_has_no_ngram_table(self):
+        model = _make_model(model_class=Qwen38, model_id=QWEN38_ID)
+        assert model._shard_file_names() == (None, None)
+
+    def test_the_local_mode_needs_only_model_and_mmproj(self, tmp_path):
+        (tmp_path / Qwen38.get_model_file_name()).write_bytes(b'm')
+        (tmp_path / Qwen38.get_vision_file_name()).write_bytes(b'mm')
+        model = _make_model(models_directory_path=tmp_path,
+                            model_class=Qwen38, model_id=QWEN38_ID)
+        assert model._resolve_model_files() == {
+            'model': str(tmp_path / Qwen38.get_model_file_name()),
+            'mmproj': str(tmp_path / Qwen38.get_vision_file_name()),
+        }
+
+    def test_the_effort_is_sent_only_while_thinking_is_on(self):
+        # The template reads the effort in the thinking branch only, so
+        # the conflict-safe path omits it while thinking is off.
+        assert _make_model(model_class=Qwen38,
+                           model_id=QWEN38_ID).get_thinking_fields() == \
+            {'chat_template_kwargs': {'enable_thinking': False}}
+        assert _make_model(model_class=Qwen38, model_id=QWEN38_ID,
+                           llama_settings={'enable_thinking': True,
+                                           'reasoning_effort': 'medium'}) \
+            .get_thinking_fields() == \
+            {'chat_template_kwargs': {'enable_thinking': True,
+                                      'reasoning_effort': 'medium'}}
+        # The unset effort is the template's default.
+        assert _make_model(model_class=Qwen38, model_id=QWEN38_ID,
+                           llama_settings={'enable_thinking': True}) \
+            .get_thinking_fields() == \
+            {'chat_template_kwargs': {'enable_thinking': True,
+                                      'reasoning_effort': 'xhigh'}}
+
+    def test_an_effort_invalid_for_qwen38_falls_back_to_the_default(self):
+        # 'high' is a Qwen 4 value; the Qwen 3.8 template raises on it.
+        model = _make_model(model_class=Qwen38, model_id=QWEN38_ID,
+                            llama_settings={'enable_thinking': True,
+                                            'reasoning_effort': 'high'})
+        assert model.get_thinking_fields() == \
+            {'chat_template_kwargs': {'enable_thinking': True,
+                                      'reasoning_effort': 'xhigh'}}
+
+    def test_the_image_token_budget(self):
+        # The same ceiling Qwen4 uses (class constants for now — an
+        # advanced setting is a follow-up task). No min floor: small
+        # images stay native.
+        assert not hasattr(Qwen38, 'image_min_tokens')
+        assert Qwen38.image_max_tokens == 4096
 
 
 # --- The model instance ---------------------------------------------------------------

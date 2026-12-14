@@ -84,6 +84,20 @@ def test_qwen4_model_imports_no_heavy_libraries(tmp_path):
                tmp_path)
 
 
+def test_gemma4_model_imports_no_heavy_libraries(tmp_path):
+    # The Gemma 4 model class runs through the same server backend.
+    _run_clean('import auto_captioning.models.gemma_4',
+               '\nassert "huggingface_hub" not in sys.modules\n',
+               tmp_path)
+
+
+def test_qwen38_model_imports_no_heavy_libraries(tmp_path):
+    # Same for the Qwen 3.8 class.
+    _run_clean('import auto_captioning.models.qwen_3_8',
+               '\nassert "huggingface_hub" not in sys.modules\n',
+               tmp_path)
+
+
 def test_main_window_imports_no_heavy_libraries(tmp_path):
     # The launch path: main_window -> auto_captioner -> models_list.
     _run_clean('import widgets.main_window', tmp_path=tmp_path)

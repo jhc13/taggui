@@ -24,8 +24,8 @@ models.
   and cleanup actions
 - Background-generated thumbnails with an on-disk cache, so re-opening a
   folder is fast
-- Caption models that run on llama.cpp, including Gemma 4 31B, Qwen 3.8 27B,
-  and Qwen4 35B (which runs through a prebuilt llama-server binary)
+- Caption models that run on llama.cpp through a prebuilt `llama-server`
+  binary, including Gemma 4 31B, Qwen 3.8 27B, and Qwen4 35B
 - Batch tag operations for renaming, deleting, and sorting tags
 - Tagging near-identical (variant) images together, with a synchronized grid preview
 - Advanced image list filtering
@@ -57,7 +57,7 @@ Download this repository (the green **Code** button on the GitHub page, then
 
 From the app folder, run the one-shot installer — it creates the virtual
 environment, installs the dependencies, and downloads the llama.cpp
-runtime the Qwen4 model needs:
+runtime the llama.cpp caption models need:
 
 **On Windows:**
 
@@ -80,15 +80,15 @@ own) and:
 1. Creates a virtual environment in `venv/`.
 2. Installs the dependencies from `requirements.txt` into it — several
    gigabytes the first time, because they include the runtimes for
-   automatic captioning (PyTorch, Hugging Face transformers, llama.cpp, and
+   automatic captioning (PyTorch, Hugging Face transformers, and
    ONNX Runtime).
 3. Downloads a pinned llama.cpp build into the `bin/` folder — the
-   `llama-server` binary the Qwen4 captioning model runs. On Linux and
+   `llama-server` binary the llama.cpp caption models run. On Linux and
    Windows the GPU variant is detected automatically from your NVIDIA
    driver; pass `--variant cuda12|cuda13|vulkan|cpu` to pick one. On
    macOS there is no variant choice — the single (Metal) build is
    installed automatically. Pass `--skip-llama` to skip this step (only
-   the Qwen4 model needs it).
+   the llama.cpp caption models need it).
 
 It is safe to re-run: an existing `venv/` is reused, and already-installed
 binaries are left alone.
@@ -99,12 +99,11 @@ binaries are left alone.
 > them anyway, or run `python tools/update_pin.py b13171` first to pin
 > them.
 
-> If the Auto-Captioner cannot start a llama.cpp model (Gemma 4 / Qwen 3.8)
-> and its console says the CUDA runtime libraries could not be loaded, the
-> environment is missing the nvidia CUDA packages (for example because
-> torch resolved to a CPU build). Delete the `venv/` folder and install
-> again — re-run the installer, or `pip install -r requirements.txt` in
-> your environment.
+> If the Auto-Captioner cannot start a llama.cpp model and its console says
+> the `llama-server` binary could not run (for example, a downloaded GPU
+> build that does not match your driver), re-run the installer with a
+> different `--variant` (or `--variant cpu`) — delete the `bin/llama.cpp/`
+> folder first, because already-installed binaries are left alone.
 
 ### 4. Install manually instead (optional)
 
@@ -135,11 +134,12 @@ pip install -r requirements.txt
 
 The first install downloads several gigabytes, because it includes the
 runtimes for automatic captioning (PyTorch, Hugging Face transformers,
-llama.cpp, and ONNX Runtime).
+and ONNX Runtime).
 
-The Qwen4 model additionally needs a `llama-server` binary from December
-2026 or newer: put one on your PATH, or set its path in `File` ->
-`Settings` — the installer's step 3 is the easy way to get one.
+The llama.cpp caption models (Gemma 4, Qwen 3.8, Qwen4) additionally need a
+`llama-server` binary from December 2026 or newer: put one on your PATH, or
+set its path in `File` -> `Settings` — the installer's step 3 is the easy
+way to get one.
 
 ### 5. Run the app
 
@@ -357,18 +357,20 @@ It can take up to several minutes to download and load a model when you first
 use it, but subsequent generations will be much faster.
 
 In addition to the Hugging Face models, TagGUI supports caption models that
-run on [llama.cpp](https://github.com/ggml-org/llama.cpp) (via
-llama-cpp-python).
+run on [llama.cpp](https://github.com/ggml-org/llama.cpp) through a
+prebuilt `llama-server` binary.
 These models are downloaded automatically from Hugging Face as GGUF files on first use,
 or loaded from a local model directory (set in `File` -> `Settings`) that
-contains the model file and its vision projector file.
+contains the model file and its vision projector file. Models auto-downloaded
+by an older version of the app are not reused — they download again into the
+app's models directory on first use.
 
-TagGUI also supports the **Qwen4-35B-A3B** vision captioning model, which
-runs through a prebuilt `llama-server` binary instead of the llama-cpp-python
-library (no released llama-cpp-python supports the model yet). The
-installer (step 3 above) downloads a pinned llama.cpp build into `bin/` and
-the app finds it automatically; you can also point `File` -> `Settings` ->
-`llama-server binary path` at your own build from December 2026 or newer.
+TagGUI also supports the **Qwen4-35B-A3B** vision captioning model. The
+`llama-server` binary is the backend for every llama.cpp model (no released
+llama-cpp-python supports Qwen4). The installer (step 3 above) downloads a
+pinned llama.cpp build into `bin/` and the app finds it automatically; you
+can also point `File` -> `Settings` -> `llama-server binary path` at your
+own build from December 2026 or newer.
 Its model files download automatically on first use, including its large
 **n-gram table** — pick its size in the model's settings (`N-gram table`:
 `BF16`, ~41 GB, the default, the model card's recommendation, or `Q8_0`,
