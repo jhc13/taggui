@@ -26,11 +26,18 @@ KV_CACHE_TYPE_NAMES: list[str] = list(KV_CACHE_TYPES)
 # set: the template's default is `xhigh`.
 REASONING_EFFORTS: list[str] = ['xhigh', 'medium', 'low']
 
-# The Qwen 4 chat template's `reasoning_effort` values — it raises on
-# anything else (and `medium` is NOT one of them). The template's default
-# is `high`; `xhigh` (the app-wide default) is kept because that is the
-# effort the model's published quality numbers were measured at.
-QWEN4_REASONING_EFFORTS: list[str] = ['xhigh', 'high', 'low']
+# The Qwen 4 chat template's `reasoning_effort` values — its model card:
+# "Reasoning effort accepts `xhigh`, `high`, `low` or `off`; the default
+# is `high`". `medium` is NOT one of them. `off` is the thinking-off
+# value: Qwen 4 has no separate thinking toggle (no checkbox row), the
+# effort value alone is the thinking control. `xhigh` is kept in the list
+# because that is the effort the model's published quality numbers were
+# measured at.
+QWEN4_REASONING_EFFORTS: list[str] = ['xhigh', 'high', 'low', 'off']
+
+# The Qwen 4 template's default effort (its model card's default) — what
+# the form shows for Qwen4 while the user has not set one.
+QWEN4_DEFAULT_REASONING_EFFORT = 'high'
 
 # The thinking-block end token of the Qwen models — Qwen 3.8 and Qwen 4
 # share it (verified against the Qwen 4 chat template); the tokenizer
@@ -47,6 +54,18 @@ QWEN_THINKING_END_TOKEN = '<' + '/think' + '>'
 # custom id that still dispatches to the llama backend).
 UNKNOWN_GPU_LAYERS_MAX = 256
 
+# The Qwen4 n-gram table choices: the setting value (and the form's combo
+# box items) maps to the Hub file the download path links as the model's
+# second shard. Both names are verified against the repository's file
+# list; the model card keeps both under `ngram/` and says "Either one
+# serves every build". Q8_0 is the default — the smaller download
+# (~22 GB vs ~41 GB at BF16), not benchmarked by the card.
+QWEN4_NGRAM_TABLES: dict[str, str] = {
+    'Q8_0': 'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf',
+    'BF16': 'ngram/Qwen4-35B-A3B-ngram-BF16.gguf',
+}
+NGRAM_TABLE_NAMES: list[str] = list(QWEN4_NGRAM_TABLES)
+
 # The llama.cpp load and thinking defaults. The values mirror what the
 # model classes used to hard-code, so the first launch behaves exactly as
 # before: Q8_0 KV cache, all layers on the GPU, thinking off. The per-
@@ -61,6 +80,10 @@ DEFAULT_LLAMA_SETTINGS: dict = {
     'kv_cache_type': 'Q8_0',
     'enable_thinking': False,
     'reasoning_effort': 'xhigh',
+    # The Qwen4 n-gram table size (its model class hook is the only
+    # reader — the other llama models have no n-gram table, so the key
+    # is inert for them).
+    'ngram_table': 'Q8_0',
 }
 
 # Per-model defaults: `n_ctx` (the context size the model used to be
@@ -84,9 +107,17 @@ def get_llama_settings(caption_settings: dict) -> dict:
 
     The form always fills the section, but the model reads it leniently:
     a missing section or key falls back to the default, so hand-built
-    `caption_settings` dicts keep working. The input is not mutated."""
+    `caption_settings` dicts keep working. The `reasoning_effort` default
+    is per-model (the Qwen 4 template's `high`, the shared `xhigh`
+    otherwise — see `get_reasoning_effort_default`), so a dict without
+    the key behaves like the form's unset state. The input is not
+    mutated."""
     settings = dict(DEFAULT_LLAMA_SETTINGS)
-    settings.update(caption_settings.get('llama_settings') or {})
+    section = caption_settings.get('llama_settings') or {}
+    settings.update(section)
+    if 'reasoning_effort' not in section:
+        settings['reasoning_effort'] = get_reasoning_effort_default(
+            caption_settings.get('model_id', ''))
     return settings
 
 
@@ -124,6 +155,27 @@ def get_reasoning_efforts(model_id: str) -> list[str]:
     if 'qwen4' in lowercase_model_id:
         return list(QWEN4_REASONING_EFFORTS)
     return list(REASONING_EFFORTS)
+
+
+def get_reasoning_effort_default(model_id: str) -> str:
+    """The `reasoning_effort` value to show for `model_id` while the user
+    has not set one: the Qwen 4 template's default (`high`, the value its
+    model card documents) or the shared default (`xhigh` — the Qwen 3.8
+    template's default). Mirrors the dispatchers above (same substring
+    matching)."""
+    if 'qwen4' in model_id.lower():
+        return QWEN4_DEFAULT_REASONING_EFFORT
+    return DEFAULT_LLAMA_SETTINGS['reasoning_effort']
+
+
+def resolve_reasoning_effort(llama_settings: dict, model_id: str) -> str:
+    """The effective `reasoning_effort` for `model_id`: the setting when
+    the model's template accepts it, the per-model default otherwise (the
+    templates raise on values their list does not contain)."""
+    effort = llama_settings.get('reasoning_effort')
+    if effort not in get_reasoning_efforts(model_id):
+        effort = get_reasoning_effort_default(model_id)
+    return effort
 
 
 def build_llama_kwargs(llama_settings: dict) -> dict:

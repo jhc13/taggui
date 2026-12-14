@@ -254,27 +254,43 @@ class TestGetSettingGroups:
         assert SettingGroup.TAGGER in PIXAI_TAGGER_GROUPS
         assert SettingGroup.SEED in LLAMA_GROUPS
         assert SettingGroup.SEED not in TRANSFORMERS_GROUPS
-        # The llama.cpp load/thinking rows: shown for all three llama
-        # models, and the reasoning-effort row is Qwen-only.
+        # The llama.cpp load rows: shown for all three llama models.
         for group in (SettingGroup.N_CTX, SettingGroup.GPU_LAYERS,
-                      SettingGroup.KV_CACHE_TYPE,
-                      SettingGroup.ENABLE_THINKING):
+                      SettingGroup.KV_CACHE_TYPE):
             assert group in LLAMA_GROUPS
             assert group in QWEN38_GROUPS
             assert group in QWEN4_GROUPS
             assert group not in TRANSFORMERS_GROUPS
             assert group not in WD_TAGGER_GROUPS
             assert group not in PIXAI_TAGGER_GROUPS
+        # The thinking checkbox: the Qwen 3.8 shows it; Qwen4 does not
+        # (its effort list includes `off`, so the effort row alone is the
+        # thinking control).
+        assert SettingGroup.ENABLE_THINKING in LLAMA_GROUPS
+        assert SettingGroup.ENABLE_THINKING in QWEN38_GROUPS
+        assert SettingGroup.ENABLE_THINKING not in QWEN4_GROUPS
+        assert SettingGroup.ENABLE_THINKING not in TRANSFORMERS_GROUPS
+        assert SettingGroup.ENABLE_THINKING not in WD_TAGGER_GROUPS
+        assert SettingGroup.ENABLE_THINKING not in PIXAI_TAGGER_GROUPS
+        # The reasoning-effort row: the Qwen models only.
         assert SettingGroup.REASONING_EFFORT in QWEN38_GROUPS
         assert SettingGroup.REASONING_EFFORT in QWEN4_GROUPS
         assert SettingGroup.REASONING_EFFORT not in LLAMA_GROUPS
+        # The n-gram table choice: Qwen4 only.
+        assert SettingGroup.NGRAM_TABLE in QWEN4_GROUPS
+        assert SettingGroup.NGRAM_TABLE not in LLAMA_GROUPS
+        assert SettingGroup.NGRAM_TABLE not in QWEN38_GROUPS
+        assert SettingGroup.NGRAM_TABLE not in TRANSFORMERS_GROUPS
+        assert SettingGroup.NGRAM_TABLE not in WD_TAGGER_GROUPS
+        assert SettingGroup.NGRAM_TABLE not in PIXAI_TAGGER_GROUPS
         # The llama rows are advanced (hidden behind the toggle); the
-        # thinking checkbox is a basic row.
+        # thinking checkbox and the effort/n-gram rows are basic rows.
         for group in (SettingGroup.N_CTX, SettingGroup.GPU_LAYERS,
                       SettingGroup.KV_CACHE_TYPE):
             assert group.is_advanced
         assert not SettingGroup.ENABLE_THINKING.is_advanced
         assert not SettingGroup.REASONING_EFFORT.is_advanced
+        assert not SettingGroup.NGRAM_TABLE.is_advanced
 
 
 # --- _import_llama_model -------------------------------------------------------------

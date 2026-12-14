@@ -179,6 +179,15 @@ class TestConfigSignature:
             assert _config_signature({
                 **BASE_SETTINGS, 'llama_settings': {key: value}}) != base
 
+    def test_the_ngram_table_choice_changes_the_signature(self):
+        # The llama-server backend links the chosen table as the model's
+        # second shard at load time; a running server has already mapped
+        # the old one, so a change must spawn a fresh worker.
+        assert _config_signature({
+            **BASE_SETTINGS,
+            'llama_settings': {'ngram_table': 'BF16'}}) != \
+            _config_signature(BASE_SETTINGS)
+
     def test_the_llama_thinking_settings_do_not_change_the_signature(self):
         # The thinking settings are chat-template variables the worker
         # updates in place on the reuse path — no process restart.
@@ -191,9 +200,9 @@ class TestConfigSignature:
     def test_a_missing_llama_section_counts_as_unset(self):
         assert _config_signature({
             **BASE_SETTINGS, 'llama_settings': None}) == \
-            ('owner/model', 'CPU', False, 0, None, None, None)
+            ('owner/model', 'CPU', False, 0, None, None, None, None)
         assert _config_signature(BASE_SETTINGS) == \
-            ('owner/model', 'CPU', False, 0, None, None, None)
+            ('owner/model', 'CPU', False, 0, None, None, None, None)
 
 
 # --- ensure_model / reuse ---------------------------------------------------------
@@ -235,6 +244,21 @@ class TestEnsureModel:
         assert len(manager._context.processes) == 2
         assert manager.process is manager._context.processes[1]
         # The old worker was asked to shut down (freeing its VRAM).
+        assert ('shutdown',) in first.received
+
+    def test_a_changed_ngram_table_choice_spawns_a_fresh_worker(self, manager):
+        # The choice only applies on a fresh load — the download path
+        # re-links the second shard (`ensure_second_shard`) — so the reuse
+        # path must not serve it: the running server would keep mapping the
+        # old table.
+        _ensure(manager)
+        first = manager._context.processes[0]
+        ok, _, errors, _ = _ensure(
+            manager, llama_settings={'ngram_table': 'BF16'})
+        assert ok is True
+        assert errors == []
+        assert len(manager._context.processes) == 2
+        assert manager.process is manager._context.processes[1]
         assert ('shutdown',) in first.received
 
     def test_load_error_reports_and_tears_down(self, manager):

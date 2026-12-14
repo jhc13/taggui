@@ -166,3 +166,6 @@ test/
 
 # Development testing and notes
 dev_local/
+
+# Managed llama.cpp binaries (downloaded by install.py; never committed)
+bin/

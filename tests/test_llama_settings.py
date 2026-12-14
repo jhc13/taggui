@@ -8,6 +8,9 @@ tests run headless under the tier-0 import isolation.
 """
 from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
                                             KV_CACHE_TYPES,
+                                            NGRAM_TABLE_NAMES,
+                                            QWEN4_DEFAULT_REASONING_EFFORT,
+                                            QWEN4_NGRAM_TABLES,
                                             QWEN4_REASONING_EFFORTS,
                                             QWEN_THINKING_END_TOKEN,
                                             REASONING_EFFORTS,
@@ -15,7 +18,9 @@ from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
                                             build_template_variables,
                                             get_llama_defaults,
                                             get_llama_settings,
+                                            get_reasoning_effort_default,
                                             get_reasoning_efforts,
+                                            resolve_reasoning_effort,
                                             split_thinking_block)
 
 # The thinking-block end tokens as rendered in the completions. Built
@@ -39,10 +44,25 @@ def test_reasoning_efforts_are_the_qwen_template_values():
 
 def test_qwen4_reasoning_efforts_differ_from_qwen_3_8():
     # The Qwen 4 template raises on anything else — and `medium` is NOT
-    # one of its values. The template's default is `high`, but the app
-    # keeps `xhigh` as the persisted default (the effort the model's
-    # published quality numbers were measured at).
-    assert QWEN4_REASONING_EFFORTS == ['xhigh', 'high', 'low']
+    # one of its values. The model card: "Reasoning effort accepts
+    # `xhigh`, `high`, `low` or `off`; the default is `high`" — `off` is
+    # the thinking-off value (Qwen4 has no separate thinking toggle), and
+    # `xhigh` is kept because that is the effort the model's published
+    # quality numbers were measured at.
+    assert QWEN4_REASONING_EFFORTS == ['xhigh', 'high', 'low', 'off']
+
+
+def test_the_qwen4_ngram_table_choices():
+    # The Hub file names are verified against the repository's file list;
+    # the model card keeps both under `ngram/` ("Either one serves every
+    # build"). Q8_0 (the smaller download) is the default.
+    assert NGRAM_TABLE_NAMES == ['Q8_0', 'BF16']
+    assert QWEN4_NGRAM_TABLES == {
+        'Q8_0': 'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf',
+        'BF16': 'ngram/Qwen4-35B-A3B-ngram-BF16.gguf',
+    }
+    assert DEFAULT_LLAMA_SETTINGS['ngram_table'] == 'Q8_0'
+    assert DEFAULT_LLAMA_SETTINGS['ngram_table'] in NGRAM_TABLE_NAMES
 
 
 def test_the_qwen_thinking_end_token_is_the_shared_one():
@@ -92,6 +112,25 @@ class TestGetLlamaSettings:
         caption_settings = {'llama_settings': {'n_ctx': 1024}}
         get_llama_settings(caption_settings)
         assert caption_settings['llama_settings'] == {'n_ctx': 1024}
+
+    def test_the_effort_default_is_per_model_when_unset(self):
+        # A hand-built dict without the key behaves like the form's unset
+        # state: the Qwen 4 template's `high`, the shared `xhigh` for the
+        # others (and for an unknown id).
+        assert get_llama_settings(
+            {'model_id': 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO'}
+        )['reasoning_effort'] == 'high'
+        assert get_llama_settings(
+            {'model_id': 'HauhauCS/Qwen3.8-27B-Uncensored'}
+        )['reasoning_effort'] == DEFAULT_LLAMA_SETTINGS['reasoning_effort']
+        assert get_llama_settings({})['reasoning_effort'] == \
+            DEFAULT_LLAMA_SETTINGS['reasoning_effort']
+
+    def test_a_set_effort_is_never_refilled(self):
+        assert get_llama_settings({
+            'model_id': 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO',
+            'llama_settings': {'reasoning_effort': 'xhigh'},
+        })['reasoning_effort'] == 'xhigh'
 
 
 class TestGetLlamaDefaults:
@@ -151,6 +190,48 @@ class TestGetReasoningEfforts:
         efforts.append('spoiler')
         assert get_reasoning_efforts(
             'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == QWEN4_REASONING_EFFORTS
+
+
+class TestReasoningEffortResolution:
+
+    def test_qwen4_defaults_to_the_card_default(self):
+        # The Qwen 4 model card's default effort.
+        assert get_reasoning_effort_default(
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == 'high'
+        assert QWEN4_DEFAULT_REASONING_EFFORT == 'high'
+
+    def test_every_other_id_defaults_to_the_shared_default(self):
+        shared = DEFAULT_LLAMA_SETTINGS['reasoning_effort']
+        assert get_reasoning_effort_default(
+            'HauhauCS/Qwen3.8-27B-Uncensored') == shared
+        assert get_reasoning_effort_default(
+            'llmfan46/gemma-4-31B-it-uncensored-heretic') == shared
+        assert get_reasoning_effort_default('owner/unknown') == shared
+
+    def test_a_valid_setting_is_kept(self):
+        assert resolve_reasoning_effort(
+            {'reasoning_effort': 'low'},
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == 'low'
+        # 'off' is a valid Qwen4 value (the thinking-off one).
+        assert resolve_reasoning_effort(
+            {'reasoning_effort': 'off'},
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == 'off'
+
+    def test_an_invalid_setting_falls_back_to_the_model_default(self):
+        # 'medium' is a Qwen 3.8 value; the Qwen 4 template raises on it.
+        assert resolve_reasoning_effort(
+            {'reasoning_effort': 'medium'},
+            'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == 'high'
+        assert resolve_reasoning_effort(
+            {'reasoning_effort': 'high'},
+            'HauhauCS/Qwen3.8-27B-Uncensored') == 'xhigh'
+
+    def test_a_missing_setting_uses_the_model_default(self):
+        assert resolve_reasoning_effort(
+            {}, 'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO') == 'high'
+        assert resolve_reasoning_effort(
+            {}, 'HauhauCS/Qwen3.8-27B-Uncensored') == \
+            DEFAULT_LLAMA_SETTINGS['reasoning_effort']
 
 
 class TestBuildLlamaKwargs:

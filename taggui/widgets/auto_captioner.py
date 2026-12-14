@@ -17,9 +17,11 @@ from PySide6.QtWidgets import (QAbstractScrollArea, QComboBox, QDockWidget,
 from auto_captioning.captioning_thread import CaptioningThread
 from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
                                             KV_CACHE_TYPE_NAMES,
+                                            NGRAM_TABLE_NAMES,
                                             REASONING_EFFORTS,
                                             UNKNOWN_GPU_LAYERS_MAX,
                                             get_llama_defaults,
+                                            get_reasoning_effort_default,
                                             get_reasoning_efforts)
 from auto_captioning.model_subprocess_manager import ModelSubprocessManager
 from auto_captioning.models_list import MODELS, get_setting_groups
@@ -36,7 +38,7 @@ from utils.settings_widgets import (FocusedScrollSettingsComboBox,
                                     SettingsPlainTextEdit)
 from utils.utils import pluralize
 from widgets.image_list import ImageList
-from auto_captioning.settings_group import SettingGroup
+from auto_captioning.settings_group import LLAMA_SPECIFIC_GROUPS, SettingGroup
 
 
 BITSANDBYTES_AVAILABLE = importlib.util.find_spec('bitsandbytes') is not None
@@ -305,7 +307,9 @@ class CaptionSettingsForm(QVBoxLayout):
         # stripped from the caption before it is saved); the reasoning-
         # effort row below it is shown for the models whose template takes
         # an effort variable (the Qwen ones), and its items follow the
-        # selected model (see `_update_reasoning_effort_items`).
+        # selected model (see `_update_reasoning_effort_items`). Qwen4 has
+        # no checkbox: its effort list includes `off`, so the effort row
+        # alone is the thinking control (see `_sync_reasoning_effort_enabled`).
         self.enable_thinking_check_box = SettingsBigCheckBox(
             key='llama_enable_thinking', default=False)
         self.enable_thinking_check_box.setToolTip(
@@ -324,11 +328,31 @@ class CaptionSettingsForm(QVBoxLayout):
         self.reasoning_effort_combo_box.addItems(REASONING_EFFORTS)
         self.reasoning_effort_combo_box.setToolTip(
             'How much the model thinks before writing the caption '
-            '(Qwen models only, with thinking enabled; the available '
-            'values depend on the selected model).')
+            '(Qwen models only; the available values depend on the '
+            'selected model). For Qwen 4, "off" means no thinking '
+            'block — the row is the thinking control for that model.')
         self._register(self.basic_settings_form,
                        self.reasoning_effort_combo_box,
                        SettingGroup.REASONING_EFFORT)
+
+        # Qwen4's n-gram table download choice — the size of the table the
+        # download path links as the model's second GGUF shard. The other
+        # llama models have no table, so the row is Qwen4-only.
+        self.ngram_table_combo_box = FocusedScrollSettingsComboBox(
+            key='llama_ngram_table',
+            default=DEFAULT_LLAMA_SETTINGS['ngram_table'])
+        self.ngram_table_combo_box.addItems(NGRAM_TABLE_NAMES)
+        self.ngram_table_combo_box.setToolTip(
+            'The size of the model\'s n-gram embedding table, downloaded '
+            'next to the model as its second GGUF shard: Q8_0 is ~22 GB '
+            '(smaller, not benchmarked), BF16 ~41 GB (the model card\'s '
+            'recommendation). The table is memory-mapped from the SSD at '
+            'runtime, so keep the models directory on a fast drive. The '
+            'choice applies when the model files are downloaded; changing '
+            'it later re-links the table on the next load.')
+        self._register(self.basic_settings_form,
+                       self.ngram_table_combo_box,
+                       SettingGroup.NGRAM_TABLE)
 
         # Add seperator line
         self.basic_settings_form.addRow(HorizontalLine())
@@ -833,8 +857,13 @@ class CaptionSettingsForm(QVBoxLayout):
             visible = (not group) or group in active_groups
             form.setRowVisible(field, visible)
 
-        # The llama rows' per-model defaults and bounds.
-        if SettingGroup.ENABLE_THINKING in active_groups:
+        # The llama rows' per-model defaults and bounds — for the models
+        # that show any llama-specific row (every llama-backend model
+        # qualifies, Qwen4 included even without the thinking checkbox
+        # row). The intersection is with the llama-only groups: the llama
+        # and transformers families share rows (PROMPT, MAX_TOKENS, ...),
+        # so those do not identify the backend.
+        if LLAMA_SPECIFIC_GROUPS & active_groups:
             self._update_llama_rows(model_id)
 
         # bitsandbytes / device override for the load-in-4-bit row.
@@ -867,6 +896,9 @@ class CaptionSettingsForm(QVBoxLayout):
         # persist), so refresh the label here.
         self._sync_gpu_layers_label()
         self._update_reasoning_effort_items(model_id)
+        # The effort row's enabled state follows the model too (the
+        # checkbox is hidden for the models without a thinking row).
+        self._sync_reasoning_effort_enabled()
 
     def _update_reasoning_effort_items(self, model_id: str):
         """Repopulate the reasoning-effort combo for the selected model.
@@ -874,18 +906,24 @@ class CaptionSettingsForm(QVBoxLayout):
         The accepted effort values differ per model (the Qwen 4 template
         raises on values its list does not contain), so the items follow
         the model. The persisted value is kept when the new model accepts
-        it; otherwise the combo shows the default without persisting it
-        (the stored value survives for the model that accepts it). All
-        under blocked signals so the swap itself is never persisted.
+        it; otherwise — and while nothing was ever persisted — the combo
+        shows the model's default (the Qwen 4 template's `high`, its model
+        card's default; the shared `xhigh` for the others) without
+        persisting it (the stored value survives for the model that
+        accepts it). All under blocked signals so the swap itself is never
+        persisted.
         """
         efforts = get_reasoning_efforts(model_id)
         combo_box = self.reasoning_effort_combo_box
-        persisted = self.settings.value(
-            combo_box.key,
-            defaultValue=DEFAULT_LLAMA_SETTINGS['reasoning_effort'],
-            type=str)
+        # "Unset" is detected with `contains()` (a missing key reads back
+        # as the default value, which would mask it — the same as the
+        # context-size row).
+        if self.settings.contains(combo_box.key):
+            persisted = self.settings.value(combo_box.key, type=str)
+        else:
+            persisted = None
         target = (persisted if persisted in efforts
-                  else DEFAULT_LLAMA_SETTINGS['reasoning_effort'])
+                  else get_reasoning_effort_default(model_id))
         combo_box.blockSignals(True)
         try:
             combo_box.clear()
@@ -908,9 +946,14 @@ class CaptionSettingsForm(QVBoxLayout):
     def _sync_reasoning_effort_enabled(self):
         # The reasoning-effort row is only meaningful while thinking is
         # on (the template reads the effort variable in the thinking
-        # branch only), so the row's widget follows the checkbox.
+        # branch only), so the row's widget follows the checkbox — except
+        # for the models whose effort list includes `off`: there the effort
+        # row IS the thinking control (no checkbox row is shown for them,
+        # so its state must not gate the row), and the row stays enabled.
+        efforts = get_reasoning_efforts(self.model_combo_box.currentText())
         self.reasoning_effort_combo_box.setEnabled(
-            self.enable_thinking_check_box.isChecked())
+            'off' in efforts
+            or self.enable_thinking_check_box.isChecked())
 
     @Slot(str)
     def set_load_in_4_bit_visibility(self, device: str):
@@ -972,7 +1015,8 @@ class CaptionSettingsForm(QVBoxLayout):
                 'enable_thinking':
                     self.enable_thinking_check_box.isChecked(),
                 'reasoning_effort':
-                    self.reasoning_effort_combo_box.currentText()
+                    self.reasoning_effort_combo_box.currentText(),
+                'ngram_table': self.ngram_table_combo_box.currentText()
             },
             'wd_tagger_settings': {
                 'show_probabilities':

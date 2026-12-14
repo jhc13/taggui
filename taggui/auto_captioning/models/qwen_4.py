@@ -1,6 +1,9 @@
 from auto_captioning.llama_server_captioning_model import \
     LlamaServerCaptioningModel
-from auto_captioning.llama_settings import QWEN_THINKING_END_TOKEN
+from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
+                                            QWEN4_NGRAM_TABLES,
+                                            QWEN_THINKING_END_TOKEN,
+                                            resolve_reasoning_effort)
 from auto_captioning.settings_group import QWEN4_GROUPS, SettingGroup
 
 
@@ -10,21 +13,30 @@ class Qwen4(LlamaServerCaptioningModel):
     of `llama_server_captioning_model.py` for why, and the TODO there about
     switching back to the in-process `llama_cpp` backend).
 
-    The model's n-gram embedding table is a separate ~41 GB GGUF that the
-    Hub keeps under `ngram/`; llama.cpp's Qwen4 layout expects it as the
-    model's second shard, so the download step links it as
-    `...-00002-of-00002.gguf` next to the model file (the local-file layout
-    already has that name — LM Studio's documented flow is the same
+    The model's n-gram embedding table is a separate GGUF that the Hub keeps
+    under `ngram/` in two sizes — Q8_0 (~22 GB) and BF16 (~41 GB, the model
+    card's recommendation, not benchmarked against Q8_0) — and llama.cpp's
+    Qwen4 layout expects it as the model's second shard, so the download step
+    links the chosen one (the `llama_settings` `ngram_table` setting, default
+    Q8_0) as `...-00002-of-00002.gguf` next to the model file (the local-file
+    layout already has that name — LM Studio's documented flow is the same
     rename). The token embedding and the table are assigned to the CPU/SSD
-    automatically whatever the GPU-layer offload is; the table is
-    memory-mapped and lazily loaded (the default for tensors over 4 GiB).
+    automatically whatever the GPU-layer offload is; the table stays on the
+    SSD, memory-mapped, and only the rows a token needs are read.
 
-    The chat template takes a `reasoning_effort` variable with a different
-    value set than the Qwen 3.8's (`xhigh` / `high` / `low` — no `medium`;
-    the template raises on unknown values), and raises on a conflicting
-    `enable_thinking`/`reasoning_effort` combination — both are handled by
-    `llama_settings` (per-model effort values; the effort is only passed
-    while thinking is on).
+    Thinking is effort-controlled only — the model card documents the
+    `reasoning_effort` chat-completion body field with the values
+    `xhigh`/`high`/`low`/`off` (default `high`; `off` = no thinking block),
+    so there is no "Enable thinking" row: the effort row alone is the
+    thinking control. The effort is sent as the body field the card documents
+    (verified against the pinned build: b13171's `common/chat.cpp` parses
+    `reasoning_effort` from the request JSON and applies it via
+    `jinja::caps_apply_reasoning_effort`); `enable_thinking` is deliberately
+    not sent — the server's `--reasoning` default (auto) enables thinking for
+    templates that support it.
+    TODO: verify the values against the GGUF's embedded template on the first
+    real run — the earlier template check disagreed with the model card,
+    which is authoritative here.
     """
 
     supports_reasoning_effort = True
@@ -59,10 +71,41 @@ class Qwen4(LlamaServerCaptioningModel):
     def get_vision_file_name() -> str:
         return 'mmproj-Qwen4-35B-A3B-BF16.gguf'
 
-    @staticmethod
-    def get_ngram_file_name() -> str:
-        return 'ngram/Qwen4-35B-A3B-ngram-BF16.gguf'
+    def get_ngram_file_name(self) -> str:
+        """The chosen n-gram table's repo path — an instance method because
+        the table size is a setting (`llama_settings` `ngram_table`, default
+        Q8_0; both file names are verified against the repository's file
+        list). An invalid value falls back to the default."""
+        table = self.llama_settings.get('ngram_table')
+        if table not in QWEN4_NGRAM_TABLES:
+            table = DEFAULT_LLAMA_SETTINGS['ngram_table']
+        return QWEN4_NGRAM_TABLES[table]
 
     @staticmethod
     def get_second_shard_file_name() -> str:
         return 'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf'
+
+    # --- Thinking: the effort body field ---------------------------------------
+
+    def get_thinking_fields(self) -> dict:
+        # The model card documents the effort as a top-level chat-completion
+        # body field, and the pinned build (b13171) parses it — see the class
+        # docstring. `enable_thinking` is deliberately not sent: the server's
+        # `--reasoning` default (auto) enables thinking for templates that
+        # support it, and the effort alone controls it ('off' means no
+        # thinking block — the card's documented flow). The value is validated
+        # against the model's accepted effort list (the template raises on
+        # anything else; an invalid value falls back to the model default).
+        # TODO: verify against the GGUF's embedded template on the first
+        # real run (the earlier template check disagreed with the card).
+        return {'reasoning_effort': resolve_reasoning_effort(
+            self.llama_settings, self.model_id)}
+
+    def thinking_enabled(self) -> bool:
+        # Thinking is effort-controlled here (no checkbox row): any effort
+        # other than 'off' expects the thinking block — this drives the
+        # console notes regardless of the (unused for this model)
+        # enable-thinking setting, which may hold a stale value from another
+        # model.
+        return resolve_reasoning_effort(self.llama_settings,
+                                        self.model_id) != 'off'

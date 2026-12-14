@@ -35,6 +35,9 @@ class SettingGroup(Enum):
     # the models whose template takes an effort variable (the Qwen ones).
     ENABLE_THINKING = ("Enable thinking", False)
     REASONING_EFFORT = ("Reasoning effort", False)
+    # Qwen4's n-gram table download choice (Q8_0 / BF16) — the size of the
+    # table the download path links as the model's second GGUF shard.
+    NGRAM_TABLE = ("N-gram table", False)
     GPU_INDEX = ("GPU index", True)
     # Shared tagger options (show probabilities, maximum tags, tags to
     # exclude), used by both the WD Tagger and the PixAI Tagger.
@@ -114,12 +117,33 @@ QWEN38_GROUPS: set[SettingGroup] = LLAMA_GROUPS | {
     SettingGroup.REASONING_EFFORT,
 }
 
-# Qwen4 adds the reasoning-effort row as well (its template takes a
-# `reasoning_effort` variable with a different value set — see
-# `llama_settings.QWEN4_REASONING_EFFORTS`). It runs through the
-# llama-server backend (see `llama_server_captioning_model.py`), but the
-# rows are the same llama.cpp ones.
-QWEN4_GROUPS: set[SettingGroup] = LLAMA_GROUPS | {
+# Qwen4 runs through the llama-server backend (see
+# `llama_server_captioning_model.py`) and differs from the Qwen 3.8 in two
+# rows: it has NO thinking checkbox — its model card's documented flow
+# controls thinking through the effort value alone (`off` means no
+# thinking block; see `llama_settings.QWEN4_REASONING_EFFORTS`) — and it
+# adds the n-gram table choice (the Q8_0 / BF16 download sizes; the other
+# llama models have no table).
+QWEN4_GROUPS: set[SettingGroup] = (
+    LLAMA_GROUPS - {SettingGroup.ENABLE_THINKING}) | {
+        SettingGroup.REASONING_EFFORT,
+        SettingGroup.NGRAM_TABLE,
+    }
+
+# The settings rows unique to the llama.cpp backends — present in no other
+# family's set. The llama and transformers families *share* rows (PROMPT,
+# MAX_TOKENS, TEMPERATURE, ...), so intersecting with LLAMA_GROUPS itself
+# does not identify the backend; intersecting with this set does (every
+# llama-backend model shows N_CTX / GPU_LAYERS / KV_CACHE_TYPE — Qwen4
+# included even without the thinking checkbox row).
+# `widgets/auto_captioner.py` uses it to decide whether the llama rows'
+# per-model defaults and bounds apply to the selected model.
+LLAMA_SPECIFIC_GROUPS: set[SettingGroup] = {
+    SettingGroup.N_CTX,
+    SettingGroup.GPU_LAYERS,
+    SettingGroup.KV_CACHE_TYPE,
+    SettingGroup.ENABLE_THINKING,
     SettingGroup.REASONING_EFFORT,
+    SettingGroup.NGRAM_TABLE,
 }
 

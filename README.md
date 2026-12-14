@@ -24,7 +24,8 @@ models.
   and cleanup actions
 - Background-generated thumbnails with an on-disk cache, so re-opening a
   folder is fast
-- Caption models that run on llama.cpp, including Gemma 4 31B and Qwen 3.8 27B
+- Caption models that run on llama.cpp, including Gemma 4 31B, Qwen 3.8 27B,
+  and Qwen4 35B (which runs through a prebuilt llama-server binary)
 - Batch tag operations for renaming, deleting, and sorting tags
 - Tagging near-identical (variant) images together, with a synchronized grid preview
 - Advanced image list filtering
@@ -52,10 +53,64 @@ Download this repository (the green **Code** button on the GitHub page, then
 **Download ZIP**) and extract it somewhere you want to keep the app, or
 `git clone` it if you prefer.
 
-### 3. Create a virtual environment and install the dependencies
+### 3. Run the installer
 
-A virtual environment is a private folder that holds this app's Python
-libraries so they don't interfere with anything else on your computer.
+From the app folder, run the one-shot installer — it creates the virtual
+environment, installs the dependencies, and downloads the llama.cpp
+runtime the Qwen4 model needs:
+
+**On Windows:**
+
+```
+install.bat
+```
+
+**On macOS / Linux:**
+
+```
+./install.sh
+```
+
+(Or run `python install.py` / `python3 install.py` directly — the launchers
+are thin wrappers around it.)
+
+The installer runs with your system Python (it needs no libraries of its
+own) and:
+
+1. Creates a virtual environment in `venv/`.
+2. Installs the dependencies from `requirements.txt` into it — several
+   gigabytes the first time, because they include the runtimes for
+   automatic captioning (PyTorch, Hugging Face transformers, llama.cpp, and
+   ONNX Runtime).
+3. Downloads a pinned llama.cpp build into the `bin/` folder — the
+   `llama-server` binary the Qwen4 captioning model runs. On Linux and
+   Windows the GPU variant is detected automatically from your NVIDIA
+   driver; pass `--variant cuda12|cuda13|vulkan|cpu` to pick one. On
+   macOS there is no variant choice — the single (Metal) build is
+   installed automatically. Pass `--skip-llama` to skip this step (only
+   the Qwen4 model needs it).
+
+It is safe to re-run: an existing `venv/` is reused, and already-installed
+binaries are left alone.
+
+> The llama.cpp downloads are checked against SHA-256 hashes recorded in
+> `llama_cpp_pin.json`. Until those hashes are filled in, the installer
+> refuses the (unverified) downloads — pass `--allow-unverified` to install
+> them anyway, or run `python tools/update_pin.py b13171` first to pin
+> them.
+
+> If the Auto-Captioner cannot start a llama.cpp model (Gemma 4 / Qwen 3.8)
+> and its console says the CUDA runtime libraries could not be loaded, the
+> environment is missing the nvidia CUDA packages (for example because
+> torch resolved to a CPU build). Delete the `venv/` folder and install
+> again — re-run the installer, or `pip install -r requirements.txt` in
+> your environment.
+
+### 4. Install manually instead (optional)
+
+If you prefer to skip the installer: a virtual environment is a private
+folder that holds this app's Python libraries so they don't interfere with
+anything else on your computer.
 Open a terminal, go into the app folder, and run:
 
 **On Windows (PowerShell):**
@@ -82,19 +137,30 @@ The first install downloads several gigabytes, because it includes the
 runtimes for automatic captioning (PyTorch, Hugging Face transformers,
 llama.cpp, and ONNX Runtime).
 
-> If the Auto-Captioner cannot start a llama.cpp model (Gemma 4 / Qwen 3.8)
-> and its console says the CUDA runtime libraries could not be loaded, the
-> environment is missing the nvidia CUDA packages (for example because
-> torch resolved to a CPU build). Delete the virtual environment, create a
-> fresh one, and run `pip install -r requirements.txt` again.
+The Qwen4 model additionally needs a `llama-server` binary from December
+2026 or newer: put one on your PATH, or set its path in `File` ->
+`Settings` — the installer's step 3 is the easy way to get one.
 
-### 4. Run the app
+### 5. Run the app
 
-From the app folder, run:
+From the app folder, run the app with the virtual environment's Python
+(the installer created `venv/`; if you installed manually, activate the
+environment first):
+
+**On Windows:**
 
 ```
-python taggui/run_gui.py
+venv\Scripts\python.exe taggui/run_gui.py
 ```
+
+**On macOS / Linux:**
+
+```
+venv/bin/python taggui/run_gui.py
+```
+
+(or activate the `venv` first — then plain `python taggui/run_gui.py`
+works.)
 
 (Run it this way, not as `python -m taggui.run_gui`.)
 
@@ -297,6 +363,18 @@ These models are downloaded automatically from Hugging Face as GGUF files on fir
 or loaded from a local model directory (set in `File` -> `Settings`) that
 contains the model file and its vision projector file.
 
+TagGUI also supports the **Qwen4-35B-A3B** vision captioning model, which
+runs through a prebuilt `llama-server` binary instead of the llama-cpp-python
+library (no released llama-cpp-python supports the model yet). The
+installer (step 3 above) downloads a pinned llama.cpp build into `bin/` and
+the app finds it automatically; you can also point `File` -> `Settings` ->
+`llama-server binary path` at your own build from December 2026 or newer.
+Its model files download automatically on first use, including its large
+**n-gram table** — pick its size in the model's settings (`N-gram table`:
+`Q8_0`, ~22 GB, the default, or `BF16`, ~41 GB, the model card's
+recommendation). The table is read from disk while captioning, so keep the
+models directory on an SSD.
+
 TagGUI also supports tagger models, which generate a list of tags (rather than
 a free-form caption) for each image: the [WD Tagger family](https://huggingface.co/SmilingWolf) and the
 [PixAI Tagger](https://huggingface.co/pixai-labs/pixai-tagger-v1.0).
@@ -380,8 +458,8 @@ Many of the other generation parameters are described in the
 
 #### **Llama.cpp model settings**
 
-llama.cpp models (such as Gemma 4 31B and Qwen3.8 27B) have their own set of settings,
-on top of the common rows above.
+llama.cpp models (such as Gemma 4 31B, Qwen3.8 27B and Qwen4 35B) have
+their own set of settings, on top of the common rows above.
 <details>
 <summary>
 llama.cpp model settings
@@ -389,8 +467,9 @@ llama.cpp model settings
 
 | Setting | What it does |
 | --- | --- |
-| `Enable thinking` | Lets the model think before writing the caption, which can improve the quality but is slower and uses more of the context. The model's reasoning is shown in the Auto-Captioner console and stripped from the saved caption automatically. |
-| `Reasoning effort` (Qwen 3.8 only) | How much the model thinks before writing the caption, while `Enable thinking` is on: `xhigh` (the default), `medium`, or `low`. |
+| `Enable thinking` | Lets the model think before writing the caption, which can improve the quality but is slower and uses more of the context. The model's reasoning is shown in the Auto-Captioner console and stripped from the saved caption automatically. (Qwen 4 has no separate switch — its `Reasoning effort` includes `off`, which turns thinking off.) |
+| `Reasoning effort` (Qwen models only) | How much the model thinks before writing the caption. Qwen 3.8: `xhigh` (the default), `medium`, or `low` — only while `Enable thinking` is on. Qwen 4: `xhigh`, `high` (the default), `low`, or `off` (no thinking block) — for this model the row is the only thinking control. |
+| `N-gram table` (Qwen 4 only) | The size of the model's n-gram embedding table, downloaded next to the model as its second file: `Q8_0` (~22 GB, the default) or `BF16` (~41 GB, the model card's recommendation). The table is read from disk while captioning, so keep the models directory on a fast drive. Changing the choice re-links the table the next time the model loads. |
 | `Seed` (advanced) | The seed for the random number generator: use `-1` for a random seed, or a fixed number to get the same caption for the same image and settings. |
 | `Maximum tokens` (advanced) | The maximum number of tokens the model may generate for a caption. |
 | `Temperature` (advanced) | How much the model varies its word choices: lower values are more deterministic, higher values more creative. |

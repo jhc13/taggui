@@ -8,8 +8,9 @@ Why a server subprocess instead of the in-process `llama_cpp` library
 supports the Qwen4 architecture (merged into llama.cpp on 2026-12-03;
 llama-cpp-python 0.3.38 — the latest release — predates it and ships no
 CUDA wheels at all), while the `llama-server` binary exposes every flag
-the model needs (the image-token budget, per-request `chat_template_kwargs`
-for the thinking settings, ...). The repo's worker-subprocess architecture
+the model needs (the image-token budget, per-request thinking control —
+chat-template variables or a top-level `reasoning_effort` body field, see
+`get_thinking_fields`, ...). The repo's worker-subprocess architecture
 absorbs the server without changes to `ModelSubprocessManager` or
 `CaptioningThread`: this module must never import `llama_cpp` (the
 lazy-startup invariant, see `auto_captioning/models_list.py`), and the one
@@ -26,6 +27,17 @@ The `device` captioning setting is not honored here (the server picks its
 device itself; the GPU-layers slider is the offload control for this
 backend).
 
+The server listens on loopback with a random per-startup API key: every
+request carries it as a Bearer token and the start-up console line masks
+it. The binary is resolved in this order: the `llama_server_path`
+setting, the managed `bin/llama.cpp` folder (`install.py` downloads it —
+searched through the repo-root `llama_runtime` module, loaded by file
+location), then the PATH; the build number is verified against the
+minimum (Qwen4 support) before the server is launched. The server dies
+with the worker even when the worker is killed: Linux via
+`PR_SET_PDEATHSIG`, Windows via a kill-on-close job object (best effort,
+unverified on a real machine); macOS has neither (see AGENTS.md).
+
 TODO: switch the Qwen4 model back to the in-process `llama_cpp` backend
 once a llama-cpp-python release with Qwen4 support ships CUDA wheels —
 other users would not need the llama-server binary then. The switch is:
@@ -35,12 +47,13 @@ as the model's second shard, and set the mtmd context's
 `image_min_tokens` / `image_max_tokens` through an `MTMDChatHandler`
 override (the fields exist in `llama_cpp.mtmd_cpp.mtmd_context_params` but
 `MTMDChatHandler._init_mtmd_context` never sets them). Until then this
-backend needs a llama.cpp build from December 2026 or newer, found on the
-PATH or through the `llama_server_path` setting.
+backend needs a llama.cpp build from December 2026 or newer.
 """
+import ctypes
 import json
 import os
 import platform
+import secrets
 import shutil
 import signal
 import socket
@@ -49,7 +62,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from functools import lru_cache
 from pathlib import Path
+from types import ModuleType
 
 from auto_captioning.auto_captioning_model import AutoCaptioningModel
 from auto_captioning.image_utils import build_caption_messages
@@ -73,6 +88,63 @@ _READY_POLL_INTERVAL = 0.5
 # Per-caption request timeout: a full generation (thinking + caption, up
 # to `max_new_tokens`) on a busy machine can take minutes.
 _REQUEST_TIMEOUT_SECONDS = 900
+
+# --- Windows: the kill-on-close job object ------------------------------------------
+#
+# Windows has no `PR_SET_PDEATHSIG` equivalent, so a worker killed without
+# running its cleanup would orphan the server holding the model's memory.
+# A job object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` closes that hole:
+# when the last handle to the job closes — the worker holds the only one —
+# the kernel terminates every process in the job. The constants and struct
+# fields are verified against the Win32 headers (mingw-w64 `winnt.h`):
+# `JobObjectExtendedLimitInformation` is info class 9 and
+# `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is 144 bytes on x64.
+
+#: Kill every process in the job when the job's last handle closes.
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+#: The `SetInformationJobObject` info class for the extended limit struct.
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+class _JobObjectBasicLimitInformation(ctypes.Structure):
+    """`JOBOBJECT_BASIC_LIMIT_INFORMATION` (Win32) — ctypes computes the
+    field offsets (they match the documented win-x64 layout). The DWORD
+    fields are `c_uint`, not `c_ulong`: Win32 DWORD is `unsigned int`
+    (4 bytes on Windows *and* Linux), while `unsigned long` is 8 bytes on
+    Linux (LP64) — `c_ulong` would break the layout there."""
+
+    _fields_ = [
+        ('PerProcessUserTimeLimit', ctypes.c_longlong),
+        ('PerJobUserTimeLimit', ctypes.c_longlong),
+        ('LimitFlags', ctypes.c_uint),
+        ('MinimumWorkingSetSize', ctypes.c_size_t),
+        ('MaximumWorkingSetSize', ctypes.c_size_t),
+        ('ActiveProcessLimit', ctypes.c_uint),
+        ('Affinity', ctypes.c_ulonglong),
+        ('PriorityClass', ctypes.c_uint),
+        ('SchedulingClass', ctypes.c_uint),
+    ]
+
+
+class _IoCounters(ctypes.Structure):
+    """`IO_COUNTERS` (Win32) — six 64-bit counters."""
+
+    _fields_ = [(name, ctypes.c_ulonglong) for name in (
+        'ReadOperationCount', 'WriteOperationCount', 'OtherOperationCount',
+        'ReadTransferCount', 'WriteTransferCount', 'OtherTransferCount')]
+
+
+class _JobObjectExtendedLimitInformation(ctypes.Structure):
+    """`JOBOBJECT_EXTENDED_LIMIT_INFORMATION` (Win32)."""
+
+    _fields_ = [
+        ('BasicLimitInformation', _JobObjectBasicLimitInformation),
+        ('IoInfo', _IoCounters),
+        ('ProcessMemoryLimit', ctypes.c_size_t),
+        ('JobMemoryLimit', ctypes.c_size_t),
+        ('PeakProcessMemoryUsed', ctypes.c_size_t),
+        ('PeakJobMemoryUsed', ctypes.c_size_t),
+    ]
 
 
 def get_default_models_directory() -> Path:
@@ -109,13 +181,18 @@ def find_free_port() -> int:
         return probe.getsockname()[1]
 
 
-def resolve_server_binary(configured_path: str) -> tuple[str | None, str | None]:
+def resolve_server_binary(configured_path: str,
+                          runtime: ModuleType | None = None,
+                          ) -> tuple[str | None, str | None]:
     """The llama-server binary to run, and a problem message if there is none.
 
-    The `llama_server_path` setting (a full binary path) wins when set;
-    otherwise `llama-server` is looked up on the PATH. The message is
-    user-facing (it is shown in the Auto-Captioner console as the load
-    error), so it names both ways to fix it.
+    Resolution order: the `llama_server_path` setting (a full binary path)
+    wins when set; otherwise the app's managed binaries under
+    `bin/llama.cpp/` (`install.py` downloads them — searched through the
+    repo-root `llama_runtime` module when one is passed); otherwise
+    `llama-server` is looked up on the PATH. The message is user-facing (it
+    is shown in the Auto-Captioner console as the load error), so it names
+    every way to fix it.
     """
     configured_path = (configured_path or '').strip()
     if configured_path:
@@ -126,15 +203,66 @@ def resolve_server_binary(configured_path: str) -> tuple[str | None, str | None]
             f'The llama-server binary at "{configured_path}" was not found '
             'or is not executable. Check the "llama-server binary path" '
             'setting (Settings dialog).')
+    if runtime is not None:
+        managed, _managed_problem = runtime.find_server_binary('')
+        if managed is not None:
+            return str(managed), None
     found = shutil.which('llama-server')
     if found:
         return found, None
     return None, (
         'No llama-server binary found. This model runs through '
-        'llama-server: install a llama.cpp build from December 2026 or '
-        'newer (that is when Qwen4 support landed), then put its '
-        'llama-server on your PATH, or set the binary path in the Settings '
-        'dialog ("llama-server binary path").')
+        'llama-server: run install.py (the repo root) to download the '
+        'pinned llama.cpp build, or put a llama.cpp build from December '
+        '2026 or newer (that is when Qwen4 support landed) on your PATH, '
+        'or set the binary path in the Settings dialog ("llama-server '
+        'binary path").')
+
+
+@lru_cache(maxsize=1)
+def _load_llama_runtime() -> ModuleType | None:
+    """The repo-root `llama_runtime` module, or None when it cannot load.
+
+    Loaded by file location: the repo root is not on the app's `sys.path`
+    (the app runs from `taggui/`), and the module is stdlib-only (no Qt, no
+    heavy dependencies — the lazy-startup invariant). None when the file is
+    missing (e.g. a PyInstaller bundle has no repo root) or fails to load;
+    callers degrade gracefully. Cached — the file never changes during a
+    run; tests clear the cache with `_load_llama_runtime.cache_clear()`.
+    """
+    try:
+        import importlib.util
+        path = Path(__file__).resolve().parents[2] / 'llama_runtime.py'
+        if not path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location('llama_runtime', path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+
+
+def check_server_build(binary_path: str) -> int | None:
+    """Verify the server binary's build number before launching it.
+
+    `llama_runtime.check_version` runs `--version` and enforces the minimum
+    build (Qwen4 support); an old or unparseable binary raises an
+    actionable error naming install.py. Returns the build number. When the
+    runtime module is unavailable the check is skipped with a note — the
+    server's own load failure is the fallback.
+    """
+    runtime = _load_llama_runtime()
+    if runtime is None:
+        print('Note: the llama-server build version could not be checked '
+              '(llama_runtime.py was not found) — continuing anyway.')
+        return None
+    build = runtime.check_version(Path(binary_path))
+    print(f'llama-server build b{build} verified (minimum supported: '
+          f'b{runtime.MINIMUM_BUILD}).')
+    return build
 
 
 def _set_parent_death_signal():
@@ -152,7 +280,6 @@ def _set_parent_death_signal():
     if platform.system() != 'Linux':
         return
     try:
-        import ctypes
         libc = ctypes.CDLL(None, use_errno=True)
         libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
                                ctypes.c_ulong, ctypes.c_ulong]
@@ -163,6 +290,73 @@ def _set_parent_death_signal():
         pass
 
 
+def _create_kill_on_close_job():
+    """A Windows job object that kills its processes when its last handle
+    closes; None on failure or off Windows.
+
+    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` makes the kernel terminate every
+    process in the job when the job handle closes. The caller keeps the
+    handle open for the worker's lifetime, so the worker's death — any
+    kind, including SIGKILL — tears the server down with it.
+    """
+    if platform.system() != 'Windows':
+        return None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p,
+                                              ctypes.c_wchar_p]
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p,
+                                                    ctypes.c_ulong,
+                                                    ctypes.c_void_p,
+                                                    ctypes.c_ulong]
+        kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        limits = _JobObjectExtendedLimitInformation()
+        limits.BasicLimitInformation.LimitFlags = \
+            _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+                job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(limits),
+                ctypes.sizeof(_JobObjectExtendedLimitInformation)):
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _link_second_shard(target: Path, ngram_path: Path) -> None:
+    """Create the shard link at `target`, pointing at `ngram_path`.
+
+    A symlink wherever the process may create one; a hard link where it
+    may not — Windows requires `SeCreateSymbolicLinkPrivilege` for
+    symlinks (an elevated prompt, or Developer Mode enabled), and a
+    standard user without it gets `OSError` (WinError 1314) instead of a
+    link, after the tens-of-GB download has already completed. A hard link
+    needs no privilege and no extra disk, and always works here: the model
+    file and the table both live under the models directory (one volume).
+    """
+    try:
+        target.symlink_to(ngram_path.resolve())
+        return
+    except OSError:
+        pass
+    try:
+        os.link(ngram_path.resolve(), target)
+    except OSError as error:
+        raise RuntimeError(
+            f'Could not link the n-gram table as "{target}" '
+            f'({ngram_path}): {error}. Symlinks on Windows need Developer '
+            'Mode or an elevated prompt, and hard links need both files on '
+            'one volume — or rename/link the table next to the model file '
+            'by hand (the LM Studio flow) and run again.') from error
+
+
 def ensure_second_shard(model_path: Path, ngram_path: Path,
                         second_shard_name: str) -> Path:
     """Make the n-gram table available as the model's second GGUF shard.
@@ -171,22 +365,52 @@ def ensure_second_shard(model_path: Path, ngram_path: Path,
     model file's second shard (`...-00001-of-00002.gguf` with
     `...-00002-of-00002.gguf` next to it); loading the first file loads
     the sibling automatically. The Hub keeps the table under `ngram/` under
-    its own name, so it is linked — not copied, the table is ~41 GB — next
-    to the model under the shard name. Idempotent: an existing file at the
-    target is left alone; a broken symlink (an interrupted run) is replaced.
+    its own name, so it is linked — not copied, the table is tens of GB —
+    next to the model under the shard name (see `_link_second_shard`: a
+    symlink where allowed, a hard link where Windows denies the symlink
+    privilege). Idempotent: a placed real file at the target is left alone
+    (the LM Studio flow places one by hand); a broken symlink (an
+    interrupted run) and a link pointing at a *different* table (the size
+    choice changed after a first download) are replaced.
+
+    A hard link is indistinguishable from a placed real file by name, so
+    the two are told apart by their link counts: a link shares its inode
+    with the table it points at and carries a second link, while a placed
+    file (renamed or copied by hand) has exactly one. A link to the current
+    table is kept; a link to an older table choice is replaced — unlinking
+    the target never removes the table itself (the table file keeps its own
+    link).
     """
     target = model_path.parent / second_shard_name
-    if target.exists():
-        return target
     if target.is_symlink():
-        target.unlink()
-    target.symlink_to(ngram_path.resolve())
+        # `resolve()` works for a missing target too (a broken symlink),
+        # so both cases fall out of the comparison.
+        if target.resolve() != ngram_path.resolve():
+            target.unlink()
+            _link_second_shard(target, ngram_path)
+        return target
+    if target.exists():
+        if os.path.samefile(target, ngram_path):
+            # An earlier run's hard link already serves the wanted table
+            # (made without the symlink privilege) — nothing to do.
+            return target
+        if target.stat().st_nlink >= 2:
+            # A link an earlier run made to an older table choice — the
+            # choice changed; replace it (the old table keeps its own
+            # link, so nothing is lost).
+            target.unlink()
+            _link_second_shard(target, ngram_path)
+        # A single-link real file: placed by hand (the LM Studio flow) —
+        # never touched.
+        return target
+    _link_second_shard(target, ngram_path)
     return target
 
 
 def build_server_args(model_path: str, mmproj_path: str | None, port: int,
                       llama_settings: dict, image_min_tokens: int,
-                      image_max_tokens: int) -> list[str]:
+                      image_max_tokens: int,
+                      api_key: str | None = None) -> list[str]:
     """The `llama-server` command-line arguments for the current settings.
 
     Pure function (testable). The KV cache type names map to the server's
@@ -194,9 +418,11 @@ def build_server_args(model_path: str, mmproj_path: str | None, port: int,
     setting's −1 "All" maps to the server's `all`. Flash attention is always
     on (the quantized KV cache types require it — the same rule as
     `llama_settings.build_llama_kwargs`). The thinking settings are
-    deliberately NOT here: they are per-request `chat_template_kwargs`
-    (see `get_template_variables`), so changing them does not restart the
-    server. The image-token budget is a class constant for now.
+    deliberately NOT here: they are per-request body fields (see
+    `get_thinking_fields`), so changing them does not restart the server.
+    The image-token budget is a class constant for now. The API key (when
+    set) is passed as `--api-key` — the flag is verified against the pinned
+    build's `--help`.
     """
     kv_cache_type = llama_settings.get('kv_cache_type')
     if kv_cache_type not in KV_CACHE_TYPES:
@@ -220,7 +446,21 @@ def build_server_args(model_path: str, mmproj_path: str | None, port: int,
         '--image-min-tokens', str(image_min_tokens),
         '--image-max-tokens', str(image_max_tokens),
     ]
+    if api_key:
+        args += ['--api-key', api_key]
     return args
+
+
+def mask_api_key(args: list[str]) -> list[str]:
+    """A copy of the server arguments with the API key value replaced —
+    the start-up console line must not print the key. (The key is also on
+    the process command line, which the loopback-only bind reduces but does
+    not eliminate; the console is the log that persists.)"""
+    masked = list(args)
+    for index, arg in enumerate(masked):
+        if arg == '--api-key' and index + 1 < len(masked):
+            masked[index + 1] = '****'
+    return masked
 
 
 def split_server_response(response: dict, thinking_end_token: str | None,
@@ -267,7 +507,8 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
     (`n_ctx`, `n_gpu_layers`, `kv_cache_type`) are server flags: changing
     them restarts the worker through
     `model_subprocess_manager._config_signature` (which already covers
-    them). The thinking settings are per-request template variables.
+    them). The thinking control is per-request (`get_thinking_fields`):
+    chat-template variables by default, or a model-specific body field.
     """
 
     # Whether the model's chat template takes a `reasoning_effort`
@@ -301,6 +542,13 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
         self.enable_thinking = self.llama_settings['enable_thinking']
         self.server_process: subprocess.Popen | None = None
         self.server_url: str | None = None
+        # The per-startup API key, generated in `load_processor_and_model`
+        # (empty until the server is started).
+        self.api_key = ''
+        # The kill-on-close job handle (Windows), kept open for the worker's
+        # lifetime — `cleanup()` deliberately never closes it (see
+        # `_assign_server_to_job`).
+        self._job_handle: int | None = None
 
     @classmethod
     def get_setting_groups(cls) -> set[SettingGroup]:
@@ -316,11 +564,11 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
         self.top_p = generation_params['top_p']
         self.repeat_penalty = generation_params['repetition_penalty']
         self.seed = caption_settings['seed']
-        # The thinking settings are per-request template variables here, so
-        # they apply to the next caption without a restart. The load
-        # settings are server flags: changing them restarts the worker
-        # through `_config_signature` (a fresh worker spawns a fresh
-        # server).
+        # The thinking control is per-request here (see
+        # `get_thinking_fields`), so it applies to the next caption
+        # without a restart. The load settings are server flags: changing
+        # them restarts the worker through `_config_signature` (a fresh
+        # worker spawns a fresh server).
         self.llama_settings = get_llama_settings(caption_settings)
         self.enable_thinking = self.llama_settings['enable_thinking']
 
@@ -340,7 +588,11 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
 
     @staticmethod
     def get_ngram_file_name() -> str | None:
-        """The n-gram table's repo path, or `None` for a model without one."""
+        """The n-gram table's repo path, or `None` for a model without one.
+
+        A model whose table depends on a setting overrides this as an
+        instance method (reading the setting from `self`) — Qwen4's
+        Q8_0/BF16 size choice is one."""
         return None
 
     @staticmethod
@@ -367,12 +619,32 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
             self.llama_settings, self.supports_reasoning_effort,
             get_reasoning_efforts(self.model_id))
 
+    def get_thinking_fields(self) -> dict:
+        """The thinking-control fields of the chat-completion body.
+
+        The default sends the thinking settings as chat-template variables
+        (`chat_template_kwargs`, see `get_template_variables`). A model
+        whose control scheme differs — Qwen 4: a top-level `reasoning_effort`
+        body field and no `enable_thinking` (the server's `--reasoning`
+        auto-detection enables thinking for templates that support it, and
+        the effort alone controls it, `off` meaning no thinking block) —
+        overrides this."""
+        return {'chat_template_kwargs': self.get_template_variables()}
+
+    def thinking_enabled(self) -> bool:
+        """Whether the model writes a thinking block — drives the console
+        notes (an empty caption is only "likely a cut-off" when a block was
+        expected). Models that control thinking some other way (Qwen 4: the
+        effort value) override this."""
+        return self.enable_thinking
+
     # --- Loading ----------------------------------------------------------------
 
     def _resolve_server_binary(self) -> tuple[str | None, str | None]:
         configured = get_settings().value(
             'llama_server_path', defaultValue='', type=str)
-        return resolve_server_binary(configured)
+        return resolve_server_binary(configured,
+                                     runtime=_load_llama_runtime())
 
     def _shard_file_names(self) -> tuple[str | None, str | None]:
         """The n-gram table's repo path and the file name it is linked as
@@ -443,6 +715,13 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
         if ngram_file_name:
             file_names.append(ngram_file_name)
         local_dir = get_default_models_directory() / repo_id
+        if ngram_file_name:
+            # The table is memory-mapped from the SSD at runtime (one row
+            # read per input token) — a slow or full disk degrades every
+            # caption, so the warning precedes the download.
+            print('Note: the n-gram table is a large download next to the '
+                  'model (~22 GB at Q8_0, ~41 GB at BF16) — keep the models '
+                  'directory on an SSD with enough free space.')
         print(f'Downloading {repo_id} (a one-time download of several '
               'tens of GB for vision models with an n-gram table)...')
         snapshot_download(repo_id=repo_id, allow_patterns=file_names,
@@ -476,33 +755,91 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
             # problem is normally already reported; this is the guard for
             # any other call path.
             raise RuntimeError(problem)
+        # The build must support the model (Qwen4) — verified before the
+        # server is launched, with an actionable error otherwise.
+        check_server_build(server_path)
         paths = self._resolve_model_files()
         port = find_free_port()
+        # A random key per server start: the server binds loopback only, but
+        # the key keeps other local processes from driving it.
+        self.api_key = secrets.token_urlsafe(32)
         args = build_server_args(paths['model'], paths['mmproj'], port,
                                  self.llama_settings,
                                  self.image_min_tokens,
-                                 self.image_max_tokens)
+                                 self.image_max_tokens,
+                                 api_key=self.api_key)
         self.server_url = f'http://127.0.0.1:{port}'
         self._start_server(server_path, args)
         self._wait_until_ready()
 
     def _start_server(self, server_path: str, args: list[str]):
-        print('Starting llama-server: ' + ' '.join([server_path, *args]))
+        print('Starting llama-server: '
+              + ' '.join([server_path, *mask_api_key(args)]))
+        # `preexec_fn` raises ValueError on Windows (Popen rejects it there),
+        # so the parent-death signal is passed only on the platforms that
+        # have it; Windows gets the kill-on-close job below instead. The
+        # worker is single-threaded at this point (the pump thread starts
+        # below), so the preexec_fn is safe here.
+        popen_kwargs = {}
+        if platform.system() != 'Windows':
+            popen_kwargs['preexec_fn'] = _set_parent_death_signal
         self.server_process = subprocess.Popen(
             [server_path, *args],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
-            # Linux: the server dies with the worker even if the worker is
-            # killed (see `_set_parent_death_signal`). The worker is
-            # single-threaded at this point (the pump thread starts below),
-            # so the preexec_fn is safe here.
-            preexec_fn=_set_parent_death_signal)
+            **popen_kwargs)
+        # Windows: the server dies with the worker even if the worker is
+        # killed without cleanup (see `_assign_server_to_job`). Best effort.
+        self._assign_server_to_job()
         # The server's output is pumped into the worker's stdout, which the
         # worker redirects into the response queue — the model-load progress
         # and any server errors reach the Auto-Captioner console.
         threading.Thread(target=self._pump_server_output, daemon=True).start()
+
+    def _assign_server_to_job(self):
+        """Put the server process in a kill-on-close job (Windows).
+
+        Best effort: every failure only prints a note, and the graceful
+        cleanup paths still cover a normal shutdown. The process handle comes
+        from `Popen._handle` (a CPython implementation detail — the public
+        API has no accessor). The job handle is deliberately never closed:
+        the job must outlive `cleanup()` so a worker killed mid-run still
+        tears the server down. Unverified on a real Windows machine (the
+        Phase 6 checklist covers it).
+        """
+        if platform.system() != 'Windows':
+            return
+        process = self.server_process
+        handle = getattr(process, '_handle', None) if process else None
+        if not handle:
+            print('Note: the llama-server process handle could not be read — '
+                  'the kill-on-close job was not assigned (a killed worker '
+                  'may orphan the server).')
+            return
+        job = _create_kill_on_close_job()
+        if job is None:
+            print('Note: the kill-on-close job object could not be created — '
+                  'a killed worker may orphan the llama-server.')
+            return
+        try:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p,
+                                                          ctypes.c_void_p]
+            kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+            if not kernel32.AssignProcessToJobObject(job, handle):
+                kernel32.CloseHandle(job)
+                print('Note: the llama-server could not be assigned to the '
+                      'kill-on-close job object — a killed worker may '
+                      'orphan it.')
+                return
+        except Exception:
+            print('Note: the llama-server could not be assigned to the '
+                  'kill-on-close job object — a killed worker may orphan '
+                  'it.')
+            return
+        self._job_handle = job
 
     def _pump_server_output(self):
         process = self.server_process
@@ -536,11 +873,18 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
             f'{_LOAD_TIMEOUT_SECONDS} seconds — see the console output '
             'above.')
 
+    def _auth_headers(self) -> dict:
+        """The extra request headers: the API key when one is set (once a
+        key is configured, the server rejects unauthenticated requests)."""
+        if not self.api_key:
+            return {}
+        return {'Authorization': f'Bearer {self.api_key}'}
+
     def _is_ready(self) -> bool:
+        request = urllib.request.Request(
+            f'{self.server_url}/health', headers=self._auth_headers())
         try:
-            with urllib.request.urlopen(
-                    f'{self.server_url}/health',
-                    timeout=2) as response:
+            with urllib.request.urlopen(request, timeout=2) as response:
                 return getattr(response, 'status', response.code) == 200
         except Exception:
             return False
@@ -555,7 +899,7 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
                          image_prompt: str) -> tuple[str, str]:
         payload = {
             'messages': model_inputs,
-            'chat_template_kwargs': self.get_template_variables(),
+            **self.get_thinking_fields(),
             'max_tokens': self.max_tokens,
             'temperature': self.temperature,
             'top_k': self.top_k,
@@ -565,7 +909,7 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
         }
         response = self._post_json('/v1/chat/completions', payload)
         thinking, caption, note = split_server_response(
-            response, self.thinking_end_token, self.enable_thinking)
+            response, self.thinking_end_token, self.thinking_enabled())
         # Mirror `LlamaCaptioningModel.generate_caption` so that
         # `Remove tag separators in caption` is honored: replace the tag
         # separator with a space so the caption is kept as a single
@@ -582,7 +926,8 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
         request = urllib.request.Request(
             url,
             data=json.dumps(payload).encode('utf-8'),
-            headers={'Content-Type': 'application/json'},
+            headers={'Content-Type': 'application/json',
+                     **self._auth_headers()},
             method='POST')
         try:
             with urllib.request.urlopen(
@@ -611,8 +956,10 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
         the worker; the handler turns that into a clean exit that runs the
         same cleanup, so the server is never left holding the model's
         memory). A worker killed by SIGKILL cannot run this — on Linux the
-        kernel still tears the server down (`_set_parent_death_signal`); on
-        macOS/Windows it may be orphaned (see AGENTS.md).
+        kernel still tears the server down (`_set_parent_death_signal`) and
+        on Windows the kill-on-close job does (`_assign_server_to_job`); on
+        macOS it may be orphaned (see AGENTS.md). The job handle is
+        deliberately not closed here — see `_assign_server_to_job`.
         """
         process = self.server_process
         if process is None:

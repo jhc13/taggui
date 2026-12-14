@@ -2,21 +2,30 @@
 The llama-server captioning backend
 (`auto_captioning/llama_server_captioning_model.py`) and the Qwen4 model
 class: the server-argument builder, the response/thinking split, the
-second-shard layout, the server-binary resolution, the models-directory
-default, the model-instance wiring (template variables, settings updates,
-local-file resolution, the shard-hook pair validation, cleanup) and the
-request error paths. The download path is covered with a stubbed
-`snapshot_download` (no network, no `huggingface_hub` download). No server
-is started and no model is loaded — the lifecycle is covered by its pure
-helpers; the worker protocol around it is covered by
-`test_subprocess_manager.py` and `test_model_worker.py`. The module never
-imports `llama_cpp`, and its one heavy dependency (`huggingface_hub`,
-download path only) is imported lazily — `test_import_isolation.py`
-checks that in a clean subprocess.
+second-shard layout, the server-binary resolution (configured / managed /
+PATH), the build-number check, the API key and auth headers, the output
+pump, the Windows kill-on-close job constants and struct layout (the
+Windows calls themselves are best-effort and unverified — see the Phase 6
+checklist), the models-directory default, the model-instance wiring
+(thinking control and request fields, settings updates, local-file
+resolution, the shard-hook pair validation, cleanup) and the request
+error paths. The download path is covered with a stubbed
+`snapshot_download` (no network, no `huggingface_hub` download). No
+server is started and no model is loaded — the lifecycle is covered by
+its pure helpers; the worker protocol
+around it is covered by `test_subprocess_manager.py` and
+`test_model_worker.py`. The module never imports `llama_cpp`, and its one
+heavy dependency (`huggingface_hub`, download path only) is imported
+lazily — `test_import_isolation.py` checks that in a clean subprocess.
 """
+import ctypes
 import io
+import json
 import multiprocessing as mp
+import os
 import stat
+import struct
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -25,9 +34,9 @@ import pytest
 
 from auto_captioning import llama_server_captioning_model as server_module
 from auto_captioning.llama_server_captioning_model import (
-    build_server_args, ensure_second_shard, find_free_port,
-    get_default_models_directory, resolve_server_binary,
-    split_server_response)
+    LlamaServerCaptioningModel, build_server_args, check_server_build,
+    ensure_second_shard, find_free_port, get_default_models_directory,
+    mask_api_key, resolve_server_binary, split_server_response)
 from auto_captioning.llama_settings import (DEFAULT_LLAMA_SETTINGS,
                                             QWEN_THINKING_END_TOKEN)
 from auto_captioning.models.qwen_4 import Qwen4
@@ -164,6 +173,35 @@ class TestBuildServerArgs:
         assert '--reasoning-effort' not in args
         assert 'thinking' not in joined.lower()
 
+    def test_no_api_key_flag_without_a_key(self):
+        # The default (no key) and an empty key both omit the flag.
+        assert '--api-key' not in build_server_args(
+            '/m.gguf', None, 1, {}, 1024, 4096)
+        assert '--api-key' not in build_server_args(
+            '/m.gguf', None, 1, {}, 1024, 4096, api_key='')
+
+    def test_the_api_key_is_passed_as_a_flag(self):
+        # The flag is verified against the pinned build's `--help`
+        # (`--api-key KEY`).
+        args = build_server_args('/m.gguf', None, 1, {}, 1024, 4096,
+                                 api_key='secret')
+        assert _flag_value(args, '--api-key') == 'secret'
+
+
+class TestMaskApiKey:
+
+    def test_the_key_value_is_replaced(self):
+        args = ['--model', 'm', '--api-key', 'secret', '--port', '1']
+        assert mask_api_key(args) == ['--model', 'm', '--api-key', '****',
+                                      '--port', '1']
+
+    def test_without_the_flag_the_args_are_unchanged(self):
+        args = ['--model', 'm', '--port', '1']
+        assert mask_api_key(args) == args
+
+    def test_a_trailing_flag_without_a_value_does_not_crash(self):
+        assert mask_api_key(['--api-key']) == ['--api-key']
+
 
 # --- split_server_response ---------------------------------------------------------
 
@@ -269,6 +307,119 @@ class TestEnsureSecondShard:
         assert target.resolve() == ngram_path.resolve()
         assert target.read_bytes() == b'table'
 
+    def test_a_symlink_to_the_wanted_table_is_left_alone(self, tmp_path):
+        # Idempotent: the link already serves the wanted table.
+        model_path = tmp_path / 'model-00001-of-00002.gguf'
+        model_path.write_bytes(b'model')
+        ngram_path = tmp_path / 'ngram' / 'table.gguf'
+        ngram_path.parent.mkdir()
+        ngram_path.write_bytes(b'table')
+        target = tmp_path / 'model-00002-of-00002.gguf'
+        target.symlink_to(ngram_path)
+        assert ensure_second_shard(model_path, ngram_path,
+                                   'model-00002-of-00002.gguf') == target
+        assert target.is_symlink()
+
+    def test_a_symlink_to_a_different_table_is_replaced(self, tmp_path):
+        # The size choice changed after a first download: the old table's
+        # link is replaced by the new one's (a real file is never touched —
+        # see `test_an_existing_file_at_the_target_is_left_alone`).
+        model_path = tmp_path / 'model-00001-of-00002.gguf'
+        model_path.write_bytes(b'model')
+        old_table = tmp_path / 'ngram' / 'old.gguf'
+        old_table.parent.mkdir()
+        old_table.write_bytes(b'old')
+        new_table = tmp_path / 'ngram' / 'new.gguf'
+        new_table.write_bytes(b'new')
+        target = tmp_path / 'model-00002-of-00002.gguf'
+        target.symlink_to(old_table)
+        assert ensure_second_shard(model_path, new_table,
+                                   'model-00002-of-00002.gguf') == target
+        assert target.resolve() == new_table.resolve()
+        assert target.read_bytes() == b'new'
+
+    def test_a_hard_link_to_the_current_table_is_kept(self, tmp_path):
+        # The Windows fallback (no symlink privilege) made this link on an
+        # earlier run: it already serves the wanted table, so it is left
+        # alone like an idempotent symlink.
+        model_path = tmp_path / 'model-00001-of-00002.gguf'
+        model_path.write_bytes(b'model')
+        ngram_path = tmp_path / 'ngram' / 'table.gguf'
+        ngram_path.parent.mkdir()
+        ngram_path.write_bytes(b'table')
+        target = tmp_path / 'model-00002-of-00002.gguf'
+        os.link(ngram_path, target)
+        assert ensure_second_shard(model_path, ngram_path,
+                                   'model-00002-of-00002.gguf') == target
+        assert os.path.samefile(target, ngram_path)
+        assert target.read_bytes() == b'table'
+
+    def test_a_hard_link_to_an_older_table_is_replaced(self, tmp_path):
+        # The size choice changed after a first download (the Windows
+        # fallback had linked the old table): the link is replaced — the
+        # old table file keeps its own link, so nothing is lost.
+        model_path = tmp_path / 'model-00001-of-00002.gguf'
+        model_path.write_bytes(b'model')
+        old_table = tmp_path / 'ngram' / 'old.gguf'
+        old_table.parent.mkdir()
+        old_table.write_bytes(b'old')
+        new_table = tmp_path / 'ngram' / 'new.gguf'
+        new_table.write_bytes(b'new')
+        target = tmp_path / 'model-00002-of-00002.gguf'
+        os.link(old_table, target)
+        assert ensure_second_shard(model_path, new_table,
+                                   'model-00002-of-00002.gguf') == target
+        assert os.path.samefile(target, new_table)
+        assert target.read_bytes() == b'new'
+        assert old_table.is_file()
+
+    def test_the_link_falls_back_to_a_hard_link_when_symlinks_are_denied(
+            self, tmp_path, monkeypatch):
+        # Windows without Developer Mode: creating the symlink raises
+        # (WinError 1314) after the download has completed — the hard link
+        # takes its place: no privilege needed, no extra disk.
+        model_path = tmp_path / 'model-00001-of-00002.gguf'
+        model_path.write_bytes(b'model')
+        ngram_path = tmp_path / 'ngram' / 'table.gguf'
+        ngram_path.parent.mkdir()
+        ngram_path.write_bytes(b'table')
+
+        def deny_symlink(self, target, target_is_directory=False):
+            raise OSError(1314, 'A required privilege is not held by the '
+                                'client')
+
+        monkeypatch.setattr(Path, 'symlink_to', deny_symlink)
+        target = ensure_second_shard(model_path, ngram_path,
+                                     'model-00002-of-00002.gguf')
+        assert not target.is_symlink()
+        assert os.path.samefile(target, ngram_path)
+        assert target.read_bytes() == b'table'
+
+    def test_a_failed_link_reports_an_actionable_error(
+            self, tmp_path, monkeypatch):
+        # Both link kinds denied (e.g. a read-only models directory, or
+        # the two files not on one volume): the error names the workarounds
+        # instead of raising a raw OS error.
+        model_path = tmp_path / 'model-00001-of-00002.gguf'
+        model_path.write_bytes(b'model')
+        ngram_path = tmp_path / 'ngram' / 'table.gguf'
+        ngram_path.parent.mkdir()
+        ngram_path.write_bytes(b'table')
+
+        def deny_symlink(self, target, target_is_directory=False):
+            raise OSError(1314, 'A required privilege is not held by the '
+                                'client')
+
+        def deny_link(src, dst, *args, **kwargs):
+            raise OSError(1, 'Operation not permitted')
+
+        monkeypatch.setattr(Path, 'symlink_to', deny_symlink)
+        monkeypatch.setattr(os, 'link', deny_link)
+        with pytest.raises(RuntimeError,
+                           match='Could not link the n-gram table'):
+            ensure_second_shard(model_path, ngram_path,
+                                'model-00002-of-00002.gguf')
+
 
 # --- resolve_server_binary ----------------------------------------------------------
 
@@ -317,8 +468,160 @@ class TestResolveServerBinary:
         monkeypatch.setattr(server_module.shutil, 'which', lambda name: None)
         path, problem = resolve_server_binary('')
         assert path is None
+        assert 'install.py' in problem
         assert 'December 2026' in problem
         assert 'llama_server_path' in problem or 'Settings' in problem
+
+
+class _StubRuntime:
+    """A `llama_runtime` stand-in (duck-typed): `find_server_binary` and
+    `check_version` with fixed results — no network, no subprocess."""
+
+    MINIMUM_BUILD = 13171
+
+    def __init__(self, managed=None, managed_problem=None, build=13171,
+                 version_error=None):
+        self._managed = managed
+        self._managed_problem = managed_problem
+        self._build = build
+        self._version_error = version_error
+        self.version_calls = []
+
+    def find_server_binary(self, configured_path=''):
+        return self._managed, self._managed_problem
+
+    def check_version(self, binary_path):
+        self.version_calls.append(str(binary_path))
+        if self._version_error is not None:
+            raise self._version_error
+        return self._build
+
+
+class TestManagedResolution:
+    """The managed-binaries step of the resolution (install.py's folder)."""
+
+    def test_the_managed_binary_wins_over_the_path(self, monkeypatch):
+        monkeypatch.setattr(server_module.shutil, 'which',
+                            lambda name: '/usr/bin/llama-server')
+        runtime = _StubRuntime(managed=Path('/managed/llama-server'))
+        assert resolve_server_binary('', runtime=runtime) == \
+            ('/managed/llama-server', None)
+
+    def test_a_managed_miss_falls_through_to_the_path(self, monkeypatch):
+        monkeypatch.setattr(server_module.shutil, 'which',
+                            lambda name: '/usr/bin/llama-server')
+        runtime = _StubRuntime(managed=None,
+                               managed_problem='No llama.cpp binaries '
+                                              'are installed.')
+        assert resolve_server_binary('', runtime=runtime) == \
+            ('/usr/bin/llama-server', None)
+
+    def test_a_configured_path_wins_over_the_managed_folder(self, tmp_path):
+        path = tmp_path / 'llama-server'
+        path.write_bytes(b'#!/bin/sh\n')
+        path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP
+                   | stat.S_IXOTH)
+        runtime = _StubRuntime(managed=Path('/managed/llama-server'))
+        assert resolve_server_binary(str(path), runtime=runtime) == \
+            (str(path), None)
+
+    def test_the_not_found_message_names_the_installer(self, monkeypatch):
+        monkeypatch.setattr(server_module.shutil, 'which', lambda name: None)
+        runtime = _StubRuntime(managed=None,
+                               managed_problem='No llama.cpp binaries '
+                                              'are installed.')
+        path, problem = resolve_server_binary('', runtime=runtime)
+        assert path is None
+        assert 'install.py' in problem
+        assert 'December 2026' in problem
+
+    def test_the_method_resolution_prefers_the_managed_binaries(
+            self, monkeypatch):
+        # Empty `llama_server_path`: the managed folder wins over the PATH.
+        monkeypatch.setattr(server_module, '_load_llama_runtime',
+                            lambda: _StubRuntime(
+                                managed=Path('/managed/llama-server')))
+        monkeypatch.setattr(server_module.shutil, 'which',
+                            lambda name: '/usr/bin/llama-server')
+        model = _make_model()
+        assert model._resolve_server_binary() == ('/managed/llama-server',
+                                                 None)
+
+
+class TestCheckServerBuild:
+
+    def test_the_build_number_is_verified_and_returned(self, monkeypatch,
+                                                       capsys):
+        runtime = _StubRuntime(build=13171)
+        monkeypatch.setattr(server_module, '_load_llama_runtime',
+                            lambda: runtime)
+        assert check_server_build('/usr/bin/llama-server') == 13171
+        assert runtime.version_calls == ['/usr/bin/llama-server']
+        assert 'verified' in capsys.readouterr().out
+
+    def test_an_old_build_raises_the_actionable_error(self, monkeypatch):
+        runtime = _StubRuntime(version_error=RuntimeError(
+            'older than the minimum supported build'))
+        monkeypatch.setattr(server_module, '_load_llama_runtime',
+                            lambda: runtime)
+        with pytest.raises(RuntimeError, match='minimum supported build'):
+            check_server_build('/usr/bin/llama-server')
+
+    def test_a_missing_runtime_module_skips_the_check(self, monkeypatch,
+                                                      capsys):
+        monkeypatch.setattr(server_module, '_load_llama_runtime',
+                            lambda: None)
+        assert check_server_build('/usr/bin/llama-server') is None
+        assert 'could not be checked' in capsys.readouterr().out
+
+    def test_the_runtime_module_loads_from_the_repo_root(self):
+        # The real module (stdlib-only, safe to import): loaded by file
+        # location because the repo root is not on the app's sys.path.
+        module = server_module._load_llama_runtime()
+        assert module is not None
+        assert module.MINIMUM_BUILD > 0
+        assert callable(module.check_version)
+        assert callable(module.find_server_binary)
+
+
+class TestKillOnCloseJob:
+    """The Windows job object — constants and struct layout (verified
+    against the Win32 headers); the calls themselves are Windows-only."""
+
+    def test_the_constants_match_the_win32_headers(self):
+        assert server_module._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE == 0x2000
+        assert server_module._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION == 9
+
+    @pytest.mark.skipif(sys.maxsize <= 2 ** 32,
+                        reason='the win-x64 layout is a 64-bit layout')
+    def test_the_structs_match_the_win_x64_layout(self):
+        assert ctypes.sizeof(
+            server_module._JobObjectBasicLimitInformation) == 64
+        assert ctypes.sizeof(server_module._IoCounters) == 48
+        assert ctypes.sizeof(
+            server_module._JobObjectExtendedLimitInformation) == 144
+        limits = server_module._JobObjectExtendedLimitInformation()
+        limits.BasicLimitInformation.LimitFlags = \
+            server_module._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        raw = ctypes.string_at(ctypes.byref(limits),
+                               ctypes.sizeof(limits))
+        # LimitFlags sits at offset 16, after the two 8-byte time limits.
+        assert raw[16:20] == struct.pack('<I', 0x2000)
+
+    def test_the_job_creation_is_a_no_op_off_windows(self, monkeypatch):
+        monkeypatch.setattr(server_module.platform, 'system',
+                            lambda: 'Linux')
+        assert server_module._create_kill_on_close_job() is None
+
+    def test_the_assignment_is_a_no_op_off_windows(self, monkeypatch,
+                                                   capsys):
+        monkeypatch.setattr(server_module.platform, 'system',
+                            lambda: 'Linux')
+        model = _make_model()
+        model.server_process = object()
+        model._assign_server_to_job()
+        assert model._job_handle is None
+        assert capsys.readouterr().out == ''
 
 
 # --- get_default_models_directory ----------------------------------------------------
@@ -374,18 +677,31 @@ class TestQwen4Class:
 
     def test_the_hub_layout(self):
         # Verified against the repo's file list: the IQ3_XXS build's first
-        # shard, the shared mmproj, and the full-size BF16 n-gram table
-        # under `ngram/` (linked as the model's second shard on download).
+        # shard, the shared mmproj, and the n-gram tables under `ngram/`
+        # (the chosen size is linked as the model's second shard on
+        # download).
         assert Qwen4.get_model_repo_id() == \
             'ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF'
         assert Qwen4.get_model_file_name() == \
             'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'
         assert Qwen4.get_vision_file_name() == \
             'mmproj-Qwen4-35B-A3B-BF16.gguf'
-        assert Qwen4.get_ngram_file_name() == \
-            'ngram/Qwen4-35B-A3B-ngram-BF16.gguf'
         assert Qwen4.get_second_shard_file_name() == \
             'Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf'
+
+    def test_the_ngram_table_follows_the_size_choice(self):
+        # The table size is a setting (`llama_settings` `ngram_table`):
+        # the default is the smaller Q8_0 download, BF16 is the model
+        # card's recommendation, and an invalid value falls back to the
+        # default (both file names are verified against the file list).
+        assert _make_model().get_ngram_file_name() == \
+            'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf'
+        assert _make_model(
+            llama_settings={'ngram_table': 'BF16'}).get_ngram_file_name() \
+            == 'ngram/Qwen4-35B-A3B-ngram-BF16.gguf'
+        assert _make_model(
+            llama_settings={'ngram_table': 'Q4_0'}).get_ngram_file_name() \
+            == 'ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf'
 
     def test_the_thinking_block_token_is_the_shared_qwen_one(self):
         assert Qwen4.thinking_end_token == QWEN_THINKING_END_TOKEN
@@ -422,27 +738,70 @@ class TestModelInstance:
         assert model.repeat_penalty == 1.0
         assert model.seed == 0
         assert model.enable_thinking is False
+        assert model.llama_settings['ngram_table'] == 'Q8_0'
         assert model.server_process is None
 
-    def test_the_template_variables_follow_the_thinking_settings(self):
-        model = _make_model()
-        assert model.get_template_variables() == {'enable_thinking': False}
-        model = _make_model(llama_settings={'enable_thinking': True})
-        assert model.get_template_variables() == {
-            'enable_thinking': True, 'reasoning_effort': 'xhigh'}
+    def test_the_request_fields_carry_the_effort_body_field(self):
+        # The model card's documented flow, verified against the pinned
+        # build (b13171's `common/chat.cpp` parses the top-level field):
+        # the effort is sent as a chat-completion body field and
+        # `enable_thinking` is deliberately not sent — the server's
+        # `--reasoning` default (auto) enables thinking for templates
+        # that support it. An unset effort is the model's default
+        # (`high`, its card's default).
+        assert _make_model().get_thinking_fields() == \
+            {'reasoning_effort': 'high'}
+        assert _make_model(llama_settings={
+            'reasoning_effort': 'xhigh'}).get_thinking_fields() == \
+            {'reasoning_effort': 'xhigh'}
+        # 'off' is the thinking-off value — passed through like any other.
+        assert _make_model(llama_settings={
+            'reasoning_effort': 'off'}).get_thinking_fields() == \
+            {'reasoning_effort': 'off'}
 
     def test_an_effort_invalid_for_qwen4_falls_back_to_the_default(self):
         # 'medium' is a Qwen 3.8 value; the Qwen 4 template raises on it.
-        model = _make_model(llama_settings={'enable_thinking': True,
-                                            'reasoning_effort': 'medium'})
-        assert model.get_template_variables() == {
-            'enable_thinking': True, 'reasoning_effort': 'xhigh'}
+        model = _make_model(llama_settings={'reasoning_effort': 'medium'})
+        assert model.get_thinking_fields() == {'reasoning_effort': 'high'}
 
-    def test_an_effort_valid_for_qwen4_is_kept(self):
-        model = _make_model(llama_settings={'enable_thinking': True,
-                                            'reasoning_effort': 'high'})
-        assert model.get_template_variables() == {
-            'enable_thinking': True, 'reasoning_effort': 'high'}
+    def test_thinking_enabled_follows_the_effort_not_the_setting(self):
+        # Qwen4 has no thinking checkbox: any effort other than 'off'
+        # expects the block — including while the (unused for this model)
+        # enable-thinking setting holds a stale value from another model.
+        assert _make_model().thinking_enabled() is True
+        assert _make_model(llama_settings={
+            'reasoning_effort': 'off'}).thinking_enabled() is False
+        assert _make_model(llama_settings={
+            'enable_thinking': True}).thinking_enabled() is True
+        assert _make_model(llama_settings={
+            'enable_thinking': True,
+            'reasoning_effort': 'off'}).thinking_enabled() is False
+
+    def test_the_base_request_fields_are_the_template_variables(self):
+        # The base class sends the thinking settings as chat-template
+        # variables; Qwen4 overrides this (see above).
+        model = _make_model(model_class=LlamaServerCaptioningModel)
+        assert model.get_thinking_fields() == \
+            {'chat_template_kwargs': {'enable_thinking': False}}
+
+    def test_the_request_carries_the_thinking_fields(self, monkeypatch):
+        # The payload wiring: the thinking fields are merged into the
+        # chat-completion body.
+        model = _make_model()
+        captured = {}
+
+        def fake_post_json(path, payload):
+            captured['path'] = path
+            captured['payload'] = payload
+            return _response('A cat sitting on a mat.')
+
+        monkeypatch.setattr(model, '_post_json', fake_post_json)
+        caption, console = model.generate_caption(
+            [{'role': 'user', 'content': 'describe'}], '')
+        assert captured['path'] == '/v1/chat/completions'
+        assert captured['payload']['reasoning_effort'] == 'high'
+        assert 'chat_template_kwargs' not in captured['payload']
+        assert caption == 'A cat sitting on a mat.'
 
     def test_update_caption_settings_applies_the_new_settings(self):
         model = _make_model()
@@ -518,14 +877,21 @@ class TestModelInstance:
 
     def test_the_error_message_reports_no_binary_on_the_path(
             self, monkeypatch):
+        # No managed binaries either: the stub stands in for "llama_runtime
+        # found nothing", so the PATH lookup is what gets exercised.
+        monkeypatch.setattr(server_module, '_load_llama_runtime',
+                            lambda: None)
         monkeypatch.setattr(server_module.shutil, 'which', lambda name: None)
         model = _make_model()
         problem = model.get_error_message()
         assert problem is not None
         assert 'No llama-server binary found' in problem
+        assert 'install.py' in problem
 
     def test_the_error_message_is_none_when_the_binary_exists(
             self, settings, monkeypatch):
+        monkeypatch.setattr(server_module, '_load_llama_runtime',
+                            lambda: None)
         monkeypatch.setattr(server_module.shutil, 'which',
                             lambda name: '/usr/bin/llama-server')
         model = _make_model()
@@ -538,18 +904,21 @@ class TestModelInstance:
 class TestDownloadModelFiles:
 
     @staticmethod
-    def _fake_download(missing_ngram: bool):
+    def _fake_download(model, missing_ngram: bool, calls: list | None = None):
         """A `snapshot_download` stand-in that places the model and vision
         files under `local_dir` — optionally leaving the n-gram table out
-        (the pattern-matches-nothing case)."""
+        (the pattern-matches-nothing case) — recording the `allow_patterns`
+        it was given when `calls` is passed."""
 
         def fake_snapshot_download(repo_id, allow_patterns, local_dir):
+            if calls is not None:
+                calls.append(list(allow_patterns))
             local = Path(local_dir)
             local.mkdir(parents=True, exist_ok=True)
             (local / Qwen4.get_model_file_name()).write_bytes(b'm')
             (local / Qwen4.get_vision_file_name()).write_bytes(b'mm')
             if not missing_ngram:
-                ngram = local / Qwen4.get_ngram_file_name()
+                ngram = local / model.get_ngram_file_name()
                 ngram.parent.mkdir(parents=True, exist_ok=True)
                 ngram.write_bytes(b'ng')
 
@@ -564,9 +933,9 @@ class TestDownloadModelFiles:
         # server load failure.
         monkeypatch.setattr(server_module, 'get_default_models_directory',
                             lambda: tmp_path)
-        monkeypatch.setattr('huggingface_hub.snapshot_download',
-                            self._fake_download(missing_ngram=True))
         model = _make_model()
+        monkeypatch.setattr('huggingface_hub.snapshot_download',
+                            self._fake_download(model, missing_ngram=True))
         with pytest.raises(RuntimeError,
                            match='n-gram table was not downloaded'):
             model._download_model_files()
@@ -575,18 +944,62 @@ class TestDownloadModelFiles:
             self, tmp_path, monkeypatch):
         monkeypatch.setattr(server_module, 'get_default_models_directory',
                             lambda: tmp_path)
-        monkeypatch.setattr('huggingface_hub.snapshot_download',
-                            self._fake_download(missing_ngram=False))
         model = _make_model()
+        monkeypatch.setattr('huggingface_hub.snapshot_download',
+                            self._fake_download(model, missing_ngram=False))
         paths = model._download_model_files()
         assert Path(paths['model']).is_file()
         assert Path(paths['mmproj']).is_file()
         second_shard = Path(paths['second_shard'])
         ngram_path = (tmp_path / Qwen4.get_model_repo_id()
-                      / Qwen4.get_ngram_file_name())
+                      / model.get_ngram_file_name())
         assert second_shard.is_symlink()
         assert second_shard.resolve() == ngram_path.resolve()
         assert second_shard.read_bytes() == b'ng'
+
+    def test_the_chosen_table_is_downloaded_and_linked(
+            self, tmp_path, monkeypatch):
+        # The size choice picks the table the download requests and links
+        # as the second shard (BF16 here — the model card's recommendation).
+        monkeypatch.setattr(server_module, 'get_default_models_directory',
+                            lambda: tmp_path)
+        model = _make_model(llama_settings={'ngram_table': 'BF16'})
+        calls = []
+        monkeypatch.setattr('huggingface_hub.snapshot_download',
+                            self._fake_download(model, missing_ngram=False,
+                                               calls=calls))
+        paths = model._download_model_files()
+        assert model.get_ngram_file_name() in calls[0]
+        second_shard = Path(paths['second_shard'])
+        ngram_path = (tmp_path / Qwen4.get_model_repo_id()
+                      / 'ngram/Qwen4-35B-A3B-ngram-BF16.gguf')
+        assert second_shard.resolve() == ngram_path.resolve()
+        assert second_shard.read_bytes() == b'ng'
+
+    def test_the_ssd_warning_is_printed_before_the_download(
+            self, tmp_path, monkeypatch, capsys):
+        # The table is memory-mapped from the SSD at runtime — the one-line
+        # warning must reach the console before the download starts.
+        monkeypatch.setattr(server_module, 'get_default_models_directory',
+                            lambda: tmp_path)
+        model = _make_model()
+        captured = []
+
+        def fake_snapshot_download(repo_id, allow_patterns, local_dir):
+            captured.append(capsys.readouterr().out)
+            local = Path(local_dir)
+            local.mkdir(parents=True, exist_ok=True)
+            (local / Qwen4.get_model_file_name()).write_bytes(b'm')
+            (local / Qwen4.get_vision_file_name()).write_bytes(b'mm')
+            ngram = local / model.get_ngram_file_name()
+            ngram.parent.mkdir(parents=True, exist_ok=True)
+            ngram.write_bytes(b'ng')
+
+        monkeypatch.setattr('huggingface_hub.snapshot_download',
+                            fake_snapshot_download)
+        model._download_model_files()
+        assert 'SSD' in captured[0]
+        assert 'Downloading' in captured[0]
 
 
 class _FakeServerProcess:
@@ -671,3 +1084,171 @@ class TestPostJsonErrors:
         monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
         with pytest.raises(RuntimeError, match='Cannot reach the llama-server'):
             model._post_json('/v1/chat/completions', {'messages': []})
+
+
+# --- The API key and the request headers ----------------------------------------------
+
+
+class TestAuthHeaders:
+
+    def test_no_key_means_no_headers(self):
+        model = _make_model()
+        assert model._auth_headers() == {}
+
+    def test_the_key_is_a_bearer_token(self):
+        model = _make_model()
+        model.api_key = 'secret'
+        assert model._auth_headers() == {'Authorization': 'Bearer secret'}
+
+
+class _FakeResponse:
+    """A `urlopen` response stand-in: a JSON payload and a status code,
+    usable as a context manager. Both `status` and `code` exist — the
+    readiness check reads `status` but evaluates `code` as the getattr
+    default (eagerly), so a fake missing it would look like a failure."""
+
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status = status
+        self.code = status
+
+    def read(self):
+        return json.dumps(self._payload).encode('utf-8')
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+
+class TestAuthenticatedRequests:
+
+    def _capture_urlopen(self, monkeypatch, captured):
+        def fake_urlopen(request, timeout=None):
+            captured['request'] = request
+            return _FakeResponse(
+                {'choices': [{'message': {'content': 'A cat.'}}]})
+
+        monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+
+    def test_the_post_carries_the_api_key(self, monkeypatch):
+        model = _make_model()
+        model.server_url = 'http://127.0.0.1:1'
+        model.api_key = 'secret'
+        captured = {}
+        self._capture_urlopen(monkeypatch, captured)
+        model._post_json('/v1/chat/completions', {'messages': []})
+        assert captured['request'].get_header(
+            'Authorization') == 'Bearer secret'
+
+    def test_the_post_without_a_key_has_no_auth_header(self, monkeypatch):
+        model = _make_model()
+        model.server_url = 'http://127.0.0.1:1'
+        captured = {}
+        self._capture_urlopen(monkeypatch, captured)
+        model._post_json('/v1/chat/completions', {'messages': []})
+        assert captured['request'].get_header('Authorization') is None
+
+    def test_the_health_check_carries_the_api_key(self, monkeypatch):
+        model = _make_model()
+        model.server_url = 'http://127.0.0.1:1'
+        model.api_key = 'secret'
+        captured = {}
+        self._capture_urlopen(monkeypatch, captured)
+        assert model._is_ready() is True
+        assert captured['request'].get_header(
+            'Authorization') == 'Bearer secret'
+
+    def test_an_unreachable_health_check_is_not_ready(self, monkeypatch):
+        model = _make_model()
+        model.server_url = 'http://127.0.0.1:1'
+
+        def fake_urlopen(request, timeout=None):
+            raise urllib.error.URLError('Connection refused')
+
+        monkeypatch.setattr(urllib.request, 'urlopen', fake_urlopen)
+        assert model._is_ready() is False
+
+
+# --- The output pump --------------------------------------------------------------------
+
+
+class TestPumpServerOutput:
+
+    def test_the_server_lines_are_printed(self, capsys):
+        model = _make_model()
+
+        class StdoutFake:
+            def __init__(self):
+                self.stdout = io.StringIO('loading model...\nserving\n')
+
+        model.server_process = StdoutFake()
+        model._pump_server_output()
+        out = capsys.readouterr().out
+        assert 'loading model...' in out
+        assert 'serving' in out
+
+    def test_a_broken_stream_never_raises(self):
+        model = _make_model()
+
+        class ExplodingStream:
+            def __iter__(self):
+                raise OSError('boom')
+
+            def close(self):
+                pass
+
+        class ProcessFake:
+            def __init__(self):
+                self.stdout = ExplodingStream()
+
+        model.server_process = ProcessFake()
+        assert model._pump_server_output() is None
+
+
+# --- The server start --------------------------------------------------------------------
+
+
+class TestStartServer:
+
+    def _fake_popen(self, monkeypatch, captured):
+        class FakeProcess:
+            # No stdout: the pump thread returns immediately.
+            stdout = None
+
+        def fake_popen(cmd, **kwargs):
+            captured['cmd'] = cmd
+            captured['kwargs'] = kwargs
+            return FakeProcess()
+
+        monkeypatch.setattr(server_module.subprocess, 'Popen', fake_popen)
+
+    def test_linux_passes_the_parent_death_signal(self, monkeypatch, capsys):
+        captured = {}
+        self._fake_popen(monkeypatch, captured)
+        monkeypatch.setattr(server_module.platform, 'system',
+                            lambda: 'Linux')
+        model = _make_model()
+        model._start_server('/usr/bin/llama-server',
+                            ['--model', 'm', '--api-key', 'secret'])
+        assert captured['kwargs']['preexec_fn'] is \
+            server_module._set_parent_death_signal
+        out = capsys.readouterr().out
+        assert '****' in out
+        assert 'secret' not in out
+
+    def test_windows_does_not_pass_preexec_fn(self, monkeypatch, capsys):
+        # Popen raises ValueError for preexec_fn on Windows; the job
+        # assignment replaces it there. Without a readable process handle
+        # the assignment notes and moves on (best effort, no crash).
+        captured = {}
+        self._fake_popen(monkeypatch, captured)
+        monkeypatch.setattr(server_module.platform, 'system',
+                            lambda: 'Windows')
+        monkeypatch.setattr(server_module, '_create_kill_on_close_job',
+                            lambda: None)
+        model = _make_model()
+        model._start_server('/usr/bin/llama-server', ['--model', 'm'])
+        assert 'preexec_fn' not in captured['kwargs']
+        assert 'Note' in capsys.readouterr().out
