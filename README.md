@@ -94,10 +94,10 @@ It is safe to re-run: an existing `venv/` is reused, and already-installed
 binaries are left alone.
 
 > The llama.cpp downloads are checked against SHA-256 hashes recorded in
-> `llama_cpp_pin.json`. Until those hashes are filled in, the installer
-> refuses the (unverified) downloads — pass `--allow-unverified` to install
-> them anyway, or run `python tools/update_pin.py b13171` first to pin
-> them.
+> `llama_cpp_pin.json` (filled in for the pinned build). The installer
+> refuses downloads that fail verification — pass `--allow-unverified` to
+> install anyway, or re-run `python tools/update_pin.py <build>` after a
+> build bump to re-pin them.
 
 > If the Auto-Captioner cannot start a llama.cpp model and its console says
 > the `llama-server` binary could not run (for example, a downloaded GPU

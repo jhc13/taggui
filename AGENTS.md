@@ -76,10 +76,10 @@ see "Tests".
   GPU variant is auto-detected from the driver, `--variant
   cuda12|cuda13|vulkan|cpu` overrides; macOS has no variant choice — the
   single Metal build is installed). Safe to re-run (an existing venv
-  is reused, installed variants are a no-op). The pin file's hashes are
-  null until `python tools/update_pin.py b13171` fills them — until then
-  the installer **refuses** the unverified binaries unless
-  `--allow-unverified` is passed.
+  is reused, installed variants are a no-op). The pin file's SHA-256
+  hashes are filled in for the pinned build; the installer **refuses**
+  downloads that fail verification unless `--allow-unverified` is passed
+  — re-run `python tools/update_pin.py <build>` after a build bump.
 - Or install manually: `requirements.txt` in a venv. Dependencies are heavy (torch,
   transformers, bitsandbytes, onnxruntime) and take a long time. Notes:
   - `onnxruntime-gpu` vs CPU-only `onnxruntime` is selected by platform
@@ -301,8 +301,9 @@ llama_runtime.py                         Managed llama.cpp runtime (stdlib
                                    + extract into `bin/llama.cpp/`, version
                                    check
 llama_cpp_pin.json                       The pin: build b13171 + per-variant
-                                   asset names (hashes null until
-                                   `tools/update_pin.py` fills them)
+                                   asset names and their SHA-256 hashes
+                                   (filled in; `tools/update_pin.py`
+                                   fills / refreshes them)
 tools/update_pin.py                      Fills the pin file's SHA-256 hashes
                                    (downloads every release asset)
 bin/                                     Gitignored: the managed llama.cpp
@@ -1866,10 +1867,11 @@ outrun the model.
   folder, and the backend resolves it there (order: `llama_server_path`
   setting → managed `bin/` → PATH; `check_server_build` verifies the
   build number — minimum b13171 — before launching, with an actionable
-  error otherwise). **The pin file's hashes are null until
-  `python tools/update_pin.py b13171` fills them** (the download is
-  several hundred MB per asset) — until then the installer refuses the
-  unverified binaries unless `--allow-unverified` is passed. The variant
+  error otherwise). **The pin file's SHA-256 hashes are filled in**
+  (`python tools/update_pin.py b13171`; the download is several hundred
+  MB per asset) — the installer refuses downloads that fail verification
+  unless `--allow-unverified` is passed; re-run the tool after a build
+  bump. The variant
   is auto-detected from the GPU driver (`llama_runtime`: `nvidia-smi`
   driver version, ≥ 580 → cuda13 — an **unverified** heuristic;
   RTX 50-series probably needs CUDA 13; `--variant` overrides it). With
