@@ -397,6 +397,7 @@ def ensure_second_shard(model_path: Path, ngram_path: Path,
 def build_server_args(model_path: str, mmproj_path: str | None, port: int,
                       llama_settings: dict, image_min_tokens: int | None,
                       image_max_tokens: int | None,
+                      vision_ubatch: int | None = None,
                       api_key: str | None = None) -> list[str]:
     """The `llama-server` command-line arguments for the current settings.
 
@@ -408,8 +409,10 @@ def build_server_args(model_path: str, mmproj_path: str | None, port: int,
     `get_thinking_fields`), so changing them does not restart the server.
     The image-token flags are passed individually when the model class sets
     them (the base declares none; `None` → omitted — the server reads the
-    mmproj metadata defaults for that value). The API key (when set) is
-    passed as `--api-key` — the flag is verified against the pinned
+    mmproj metadata defaults for that value). A non-causal-vision model
+    (Gemma 4) passes `vision_ubatch` as `--ubatch-size` so the server does
+    not cap the image budget to the default n_ubatch. The API key (when set)
+    is passed as `--api-key` — the flag is verified against the pinned
     build's `--help`.
     """
     kv_cache_type = llama_settings.get('kv_cache_type')
@@ -439,6 +442,10 @@ def build_server_args(model_path: str, mmproj_path: str | None, port: int,
         args += ['--image-min-tokens', str(image_min_tokens)]
     if image_max_tokens is not None:
         args += ['--image-max-tokens', str(image_max_tokens)]
+    # Non-causal vision (Gemma 4): raise the ubatch to the image budget so
+    # the server does not cap it (it caps the budget to n_ubatch otherwise).
+    if vision_ubatch is not None:
+        args += ['--ubatch-size', str(vision_ubatch)]
     if api_key:
         args += ['--api-key', api_key]
     return args
@@ -512,10 +519,17 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
     thinking_end_token: str | None = None
 
     # The image-token budget (`--image-min-tokens`/`--image-max-tokens`) is
-    # deliberately not declared here — a model that needs a ceiling sets
-    # it (Qwen4 and Qwen 3.8 do), and the start-up call resolves each
-    # value with `getattr`. A model without one runs with the server's
-    # mmproj metadata defaults (the old in-process behavior).
+    # deliberately not declared here — a model that needs a ceiling sets it
+    # (Qwen4, Qwen 3.8 and Gemma 4 all set a max), and the start-up call
+    # resolves each value with `getattr`. A model without one runs with the
+    # server's mmproj metadata defaults (the old in-process behavior).
+
+    # Whether this model's vision encoder is non-causal (Gemma 4's gemma4v
+    # projector). Non-causal vision processes the image in one ubatch, so
+    # the server caps the image budget to n_ubatch (default 512) unless the
+    # backend passes `--ubatch-size` = the budget. Causal vision (the Qwen
+    # models) needs no such override.
+    non_causal_vision = False
 
     def __init__(self,
                   worker_context: WorkerContext,
@@ -737,6 +751,20 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
             paths['second_shard'] = str(second_shard)
         return paths
 
+    def get_vision_ubatch(self) -> int | None:
+        """The `--ubatch-size` for this model, or None to pass none.
+
+        A non-causal vision encoder (Gemma 4's gemma4v) processes the
+        image in one ubatch, and the server caps the image budget to
+        n_ubatch (default 512) unless the ubatch is raised to the budget —
+        so the ubatch follows the budget. Causal vision (the Qwen models)
+        needs no override. The budget is resolved with `getattr` like the
+        rest of it: a non-causal model without one passes no ubatch."""
+        image_max_tokens = getattr(self, 'image_max_tokens', None)
+        if self.non_causal_vision and image_max_tokens is not None:
+            return image_max_tokens
+        return None
+
     def load_processor_and_model(self):
         print(f'Loading {self.model_id}...')
         server_path, problem = self._resolve_server_binary()
@@ -755,12 +783,14 @@ class LlamaServerCaptioningModel(AutoCaptioningModel):
         # the key keeps other local processes from driving it.
         self.api_key = secrets.token_urlsafe(32)
         # The budget is model-specific: the base class declares none, so
-        # resolve each value only if this model sets it (Qwen4/Qwen 3.8
-        # set the max; Gemma 4 sets neither).
+        # resolve each value only if this model sets it (Qwen4/Qwen 3.8 and
+        # Gemma 4 set the max; none sets a min). The ubatch follows the
+        # budget for non-causal-vision models (see `get_vision_ubatch`).
         args = build_server_args(paths['model'], paths['mmproj'], port,
                                  self.llama_settings,
                                  getattr(self, 'image_min_tokens', None),
                                  getattr(self, 'image_max_tokens', None),
+                                 vision_ubatch=self.get_vision_ubatch(),
                                  api_key=self.api_key)
         self.server_url = f'http://127.0.0.1:{port}'
         self._start_server(server_path, args)

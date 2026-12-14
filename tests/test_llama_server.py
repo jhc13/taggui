@@ -9,8 +9,9 @@ pump, the Windows kill-on-close job constants and struct layout (the
 Windows calls themselves are best-effort and unverified — see the Phase 6
 checklist), the models-directory default, the model-instance wiring
 (thinking control and request fields, settings updates, local-file
-resolution, the shard-hook pair validation, cleanup) and the request
-error paths. The download path is covered with a stubbed
+resolution, the shard-hook pair validation, cleanup, the vision-ubatch
+start-up wiring with the launch stubbed) and the request error paths. The
+download path is covered with a stubbed
 `snapshot_download` (no network, no `huggingface_hub` download). No
 server is started and no model is loaded — the lifecycle is covered by
 its pure helpers; the worker protocol
@@ -98,6 +99,15 @@ class _ShardNameWithoutNgram(Qwen4):
         return None
 
 
+class _NonCausalWithoutBudget(LlamaServerCaptioningModel):
+    """A non-causal-vision model that declares no budget attribute — the
+    ubatch resolution must fall back to None (no flag), not raise (the
+    budget attributes are resolved with `getattr`; the base declares
+    none)."""
+
+    non_causal_vision = True
+
+
 def _flag_value(args: list[str], flag: str) -> str:
     """The value that follows `flag` in an argument list."""
     index = args.index(flag)
@@ -145,6 +155,19 @@ class TestBuildServerArgs:
         args = build_server_args('/m.gguf', '/mmproj.gguf', 1, {}, None, 4096)
         assert _flag_value(args, '--image-max-tokens') == '4096'
         assert '--image-min-tokens' not in args
+
+    def test_vision_ubatch_is_passed_when_set(self):
+        # A non-causal-vision model (Gemma 4) raises the ubatch to the image
+        # budget so the server does not cap it to the default n_ubatch.
+        args = build_server_args('/m.gguf', '/mmproj.gguf', 1, {}, None, 560,
+                                 vision_ubatch=560)
+        assert _flag_value(args, '--image-max-tokens') == '560'
+        assert _flag_value(args, '--ubatch-size') == '560'
+
+    def test_vision_ubatch_is_omitted_by_default(self):
+        # Causal-vision models (Qwen) pass no ubatch override.
+        args = build_server_args('/m.gguf', '/mmproj.gguf', 1, {}, None, 4096)
+        assert '--ubatch-size' not in args
 
     def test_an_explicit_layer_count_is_passed_through(self):
         args = build_server_args('/m.gguf', None, 1,
@@ -735,9 +758,11 @@ class TestQwen4Class:
     def test_the_image_token_budget(self):
         # The ceiling the server is started with (class constants for now —
         # an advanced setting is a follow-up task). No min floor: small
-        # images stay native.
+        # images stay native. Causal vision: the server needs no ubatch
+        # override for this model.
         assert not hasattr(Qwen4, 'image_min_tokens')
         assert Qwen4.image_max_tokens == 4096
+        assert Qwen4.non_causal_vision is False
 
     def test_the_default_prompt_is_the_shared_captioner_prompt(self):
         # The same default prompt the Qwen 3.8 uses.
@@ -803,14 +828,17 @@ class TestGemma4Class:
             {'chat_template_kwargs': {'enable_thinking': True}}
         assert model.thinking_enabled() is True
 
-    def test_no_image_token_budget_is_set(self):
-        # The 4096-context model cannot get the 4096-token image cap — a
-        # large image would fill the context and the request would fail
-        # with a context-size error. The base class declares no budget and
-        # this model sets none: no flags, so the server reads the mmproj
-        # metadata defaults (the old in-process behavior).
+    def test_the_image_token_budget(self):
+        # The 560 tier (one of Gemma 4's supported 70/140/280/560/1120):
+        # keeps detail for larger images instead of the mmproj default cap
+        # (280). The 4096 context fits the worst case (560 image tokens +
+        # prompt + generation) — a 4096-token cap would not. No min floor:
+        # small images stay native.
         assert not hasattr(Gemma4, 'image_min_tokens')
-        assert not hasattr(Gemma4, 'image_max_tokens')
+        assert Gemma4.image_max_tokens == 560
+        # Non-causal vision → the backend passes --ubatch-size = the budget
+        # (the server caps the budget to n_ubatch otherwise).
+        assert Gemma4.non_causal_vision is True
 
 
 class TestQwen38Class:
@@ -876,9 +904,11 @@ class TestQwen38Class:
     def test_the_image_token_budget(self):
         # The same ceiling Qwen4 uses (class constants for now — an
         # advanced setting is a follow-up task). No min floor: small
-        # images stay native.
+        # images stay native. Causal vision: the server needs no ubatch
+        # override for this model.
         assert not hasattr(Qwen38, 'image_min_tokens')
         assert Qwen38.image_max_tokens == 4096
+        assert Qwen38.non_causal_vision is False
 
 
 # --- The model instance ---------------------------------------------------------------
@@ -1409,3 +1439,60 @@ class TestStartServer:
         model._start_server('/usr/bin/llama-server', ['--model', 'm'])
         assert 'preexec_fn' not in captured['kwargs']
         assert 'Note' in capsys.readouterr().out
+
+
+# --- The vision ubatch wiring ----------------------------------------------------------
+
+
+class TestVisionUbatchWiring:
+
+    def _stub_load_path(self, model, monkeypatch, captured):
+        """Stub everything `load_processor_and_model` needs besides the
+        argument computation — the binary resolution, the build check, the
+        file resolution, the port, the launch and the readiness wait —
+        capturing the args the real server would be started with."""
+        monkeypatch.setattr(model, '_resolve_server_binary',
+                            lambda: ('/usr/bin/llama-server', None))
+        monkeypatch.setattr(server_module, 'check_server_build',
+                            lambda path: None)
+        monkeypatch.setattr(model, '_resolve_model_files',
+                            lambda: {'model': '/m.gguf',
+                                     'mmproj': '/mmproj.gguf'})
+        monkeypatch.setattr(server_module, 'find_free_port', lambda: 1234)
+        monkeypatch.setattr(model, '_start_server',
+                            lambda path, args: captured.update(
+                                server_path=path, args=args))
+        monkeypatch.setattr(model, '_wait_until_ready', lambda: None)
+
+    def test_gemma4_starts_with_the_560_budget_and_the_ubatch(
+            self, monkeypatch):
+        # The end-to-end wiring: the non-causal-vision model's budget is
+        # passed as --image-max-tokens AND as --ubatch-size — without the
+        # ubatch the server would cap the budget (560 > the default
+        # n_ubatch 512, so it would be clamped back to 512).
+        captured = {}
+        model = _make_model(model_class=Gemma4, model_id=GEMMA4_ID)
+        self._stub_load_path(model, monkeypatch, captured)
+        model.load_processor_and_model()
+        args = captured['args']
+        assert captured['server_path'] == '/usr/bin/llama-server'
+        assert _flag_value(args, '--image-max-tokens') == '560'
+        assert _flag_value(args, '--ubatch-size') == '560'
+        assert '--image-min-tokens' not in args
+
+    def test_qwen4_starts_with_the_ceiling_and_no_ubatch(self, monkeypatch):
+        # The causal-vision model passes the ceiling only — no ubatch
+        # override (its vision does not need the image in one ubatch).
+        captured = {}
+        model = _make_model()
+        self._stub_load_path(model, monkeypatch, captured)
+        model.load_processor_and_model()
+        args = captured['args']
+        assert _flag_value(args, '--image-max-tokens') == '4096'
+        assert '--ubatch-size' not in args
+
+    def test_a_non_causal_model_without_a_budget_passes_no_ubatch(self):
+        # The getattr fallback: a non-causal model that declares no budget
+        # attribute must not raise — it passes no ubatch flag.
+        model = _make_model(model_class=_NonCausalWithoutBudget)
+        assert model.get_vision_ubatch() is None

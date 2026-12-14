@@ -1406,18 +1406,22 @@ AutoCaptioningModel (ABC; auto_captioning_model.py)
   (LM Studio's documented flow — a placed real file at the target is never
   touched). Gemma 4 and Qwen 3.8 have no n-gram table (the base hooks return
   `None`). The image-token budget (`--image-min-tokens`/`--image-max-tokens`)
-  is a class constant for now (an advanced setting is a follow-up task).
-  Qwen4 and Qwen 3.8 set **only the ceiling** — `--image-max-tokens 4096`
-  (their 8192 contexts fit the worst case: 4096 image tokens + prompt +
-  generation) — so large images keep full detail instead of being
-  downscaled to the mmproj default cap of 2116 tokens. No model sets a min
-  floor: the upstream 1024 minimum is a grounding-task recommendation, and
-  upscaling small images adds interpolated pixels and prefill cost, not
-  detail. The base class declares no budget attributes — the start-up call
-  resolves each value with `getattr`, and Gemma 4 passes none: the flags
-  are omitted and the server reads the mmproj metadata defaults (the old
-  in-process behavior — Gemma 4's 4096 context cannot fit a 4096-token
-  image).
+  is a class constant for now (an advanced setting is a follow-up task). No
+  model sets a min floor: the upstream 1024 minimum is a grounding-task
+  recommendation, and upscaling small images adds interpolated pixels and
+  prefill cost, not detail. Qwen4 and Qwen 3.8 set **only the ceiling** —
+  `--image-max-tokens 4096` (their 8192 contexts fit the worst case: 4096
+  image tokens + prompt + generation) — so large images keep full detail
+  instead of being downscaled to the mmproj default cap of 2116 tokens;
+  their vision is causal, so no ubatch override is needed. Gemma 4 sets the
+  **560 tier** (`--image-max-tokens 560`, one of its supported
+  70/140/280/560/1120 budgets; the 4096 context fits 560 image tokens +
+  prompt + generation, though not a 4096-token cap) and declares
+  `non_causal_vision = True` — its gemma4v vision encoder is non-causal, so
+  the image must fit in one ubatch and the backend passes `--ubatch-size` =
+  the budget (else the server caps it to the default n_ubatch 512). The base
+  class declares no budget attributes (the start-up call resolves each with
+  `getattr`) but does declare `non_causal_vision` (default `False`).
 
 ### Lazy startup (per-captioner imports)
 
