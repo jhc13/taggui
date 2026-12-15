@@ -50,6 +50,12 @@ BITSANDBYTES_AVAILABLE = importlib.util.find_spec('bitsandbytes') is not None
 PROMPT_DEFAULT_LINES = 4
 PROMPT_MIN_LINES = 2
 
+# The console's default and minimum heights, in text lines — the same grip
+# mechanism and persistence convention as the prompt box (the console grip
+# persists its height under `console_box_height`).
+CONSOLE_DEFAULT_LINES = 4
+CONSOLE_MIN_LINES = 2
+
 
 def set_text_edit_height(text_edit: QPlainTextEdit, line_count: int):
     """
@@ -66,32 +72,35 @@ def set_text_edit_height(text_edit: QPlainTextEdit, line_count: int):
     text_edit.setFixedHeight(height)
 
 
-class PromptResizeGrip(QFrame):
-    """The thin full-width strip under the prompt box.
+class TextResizeGrip(QFrame):
+    """The thin full-width strip under a text box (the prompt box and the
+    Auto-Captioner's console).
 
-    Dragged up/down to resize the prompt box to any height (clamped to
-    `PROMPT_MIN_LINES` lines); the height is persisted when the drag ends,
+    Dragged up/down to resize the box to any height (clamped to `min_lines`
+    lines); the height is persisted under `settings_key` when the drag ends,
     so the box reopens in the size the user left it in.
     """
 
     def __init__(self, text_edit: QPlainTextEdit, settings: QSettings,
+                 settings_key: str, default_lines: int, min_lines: int,
                  parent: QWidget | None = None):
         super().__init__(parent)
         self.text_edit = text_edit
         self.settings = settings
+        self.settings_key = settings_key
         self.setFixedHeight(8)
         self.setCursor(Qt.CursorShape.SizeVerCursor)
-        self.setToolTip('Drag up or down to resize the prompt box. '
+        self.setToolTip('Drag up or down to resize the box. '
                         'The box remembers its height.')
         # The drag floor, in pixels (calibrated from a line count so it
         # adapts to the user's font size).
-        set_text_edit_height(self.text_edit, PROMPT_MIN_LINES)
+        set_text_edit_height(self.text_edit, min_lines)
         self._min_height = self.text_edit.minimumHeight()
         # The saved height (in pixels) wins over the default; a missing or
         # non-positive value falls back to the default line count.
-        saved = self.settings.value('prompt_box_height', type=int)
+        saved = self.settings.value(settings_key, type=int)
         if saved is None or saved <= 0:
-            set_text_edit_height(self.text_edit, PROMPT_DEFAULT_LINES)
+            set_text_edit_height(self.text_edit, default_lines)
         else:
             self._apply_height(saved)
         self._drag_start_global_y: int | None = None
@@ -126,7 +135,7 @@ class PromptResizeGrip(QFrame):
             self._drag_start_height = None
             self.releaseMouse()
             self.settings.setValue(
-                'prompt_box_height', self.text_edit.minimumHeight())
+                self.settings_key, self.text_edit.minimumHeight())
             event.accept()
 
     def paintEvent(self, event: QPaintEvent):
@@ -271,8 +280,11 @@ class CaptionSettingsForm(QVBoxLayout):
             'Instructions given to the captioning model. You can use '
             '{tags}, {name}, or {directory}/{folder} to insert '
             'information about each image into the prompt.')
-        self.prompt_resize_grip = PromptResizeGrip(self.prompt_text_edit,
-                                                   self.settings)
+        self.prompt_resize_grip = TextResizeGrip(self.prompt_text_edit,
+                                                 self.settings,
+                                                 'prompt_box_height',
+                                                 PROMPT_DEFAULT_LINES,
+                                                 PROMPT_MIN_LINES)
         # The grip and the box share one container so the per-model row
         # visibility (the taggers have no prompt row) hides both together.
         self.prompt_box = QWidget()
@@ -1182,16 +1194,29 @@ class AutoCaptioner(QDockWidget):
         self.progress_bar.setFormat('%v / %m images captioned (%p%)')
         self.progress_bar.hide()
         self.console_text_edit = QPlainTextEdit()
-        set_text_edit_height(self.console_text_edit, 4)
         self.console_text_edit.setReadOnly(True)
-        self.console_text_edit.hide()
+        # The console is resizable like the prompt box: the grip strip under
+        # it is dragged up/down to whatever height the user wants, and the
+        # height is remembered in the `console_box_height` setting.
+        self.console_resize_grip = TextResizeGrip(
+            self.console_text_edit, self.settings, 'console_box_height',
+            CONSOLE_DEFAULT_LINES, CONSOLE_MIN_LINES)
+        # The console and its grip share one container so they show and hide
+        # together: the console starts hidden and is revealed with the first
+        # console output (the same pattern the prompt box uses).
+        self.console_box = QWidget()
+        console_box_layout = QVBoxLayout(self.console_box)
+        console_box_layout.setContentsMargins(0, 0, 0, 0)
+        console_box_layout.addWidget(self.console_text_edit)
+        console_box_layout.addWidget(self.console_resize_grip)
+        self.console_box.hide()
         self.caption_settings_form = CaptionSettingsForm()
         # Everything below the pinned start button is scrollable. The
         # progress bar is pinned next to the start button so it stays
         # visible while captioning runs.
         scroll_container = QWidget()
         scroll_layout = QVBoxLayout(scroll_container)
-        scroll_layout.addWidget(self.console_text_edit)
+        scroll_layout.addWidget(self.console_box)
         scroll_layout.addLayout(self.caption_settings_form)
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
@@ -1316,8 +1341,8 @@ class AutoCaptioner(QDockWidget):
         text = text.strip()
         if not text:
             return
-        if self.console_text_edit.isHidden():
-            self.console_text_edit.show()
+        if self.console_box.isHidden():
+            self.console_box.show()
         if self.replace_last_console_text_edit_block:
             self.replace_last_console_text_edit_block = False
             # Select and remove the last block of text.

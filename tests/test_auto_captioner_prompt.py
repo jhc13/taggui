@@ -7,13 +7,14 @@ wants (never shorter than 2 lines), and the height is remembered in the
 `prompt_box_height` setting.
 """
 import pytest
-from PySide6.QtCore import (QCoreApplication, QEvent, QPointF, QPoint, Qt)
-from PySide6.QtGui import QImage, QMouseEvent
-from PySide6.QtWidgets import QPlainTextEdit
+from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtGui import QImage
 
 from widgets.auto_captioner import (PROMPT_DEFAULT_LINES, PROMPT_MIN_LINES,
-                                    CaptionSettingsForm, PromptResizeGrip,
-                                    set_text_edit_height)
+                                    CaptionSettingsForm)
+
+from tests.helpers import (_drag_grip, _press_and_release,
+                           _reference_height)
 
 
 @pytest.fixture
@@ -41,64 +42,6 @@ def make_captioner_form(qapp):
         form.deleteLater()
         QCoreApplication.instance().sendPostedEvents(
             form, QEvent.Type.DeferredDelete)
-
-
-def _reference_height(line_count: int) -> int:
-    """The fixed height `set_text_edit_height` gives a fresh box of
-    `line_count` lines — the same formula the prompt box uses, so the
-    expected heights stay correct if that formula changes. A fixed height
-    reads back as the widget's minimum height (there is no `fixedHeight()`
-    getter)."""
-    sample = QPlainTextEdit()
-    set_text_edit_height(sample, line_count)
-    return sample.minimumHeight()
-
-
-def _drag_grip(grip: PromptResizeGrip, dy: int):
-    """Simulate a left-button drag on the grip: press at its center, move
-    the cursor by `dy` pixels in global Y (in 1-px steps), release.
-
-    The events are sent straight to the grip instead of being routed
-    through a window's hit test, so the drag logic is exercised
-    deterministically offscreen (the grip's `grabMouse` keeps the grip
-    receiving the moves in real use).
-    """
-    local = QPointF(grip.width() / 2, grip.height() / 2)
-    # Keep the running position as a QPointF: this PySide6 build has no
-    # `QPoint + QPointF` operator.
-    global_pos = QPointF(
-        grip.mapToGlobal(QPoint(int(local.x()), int(local.y()))))
-    press = QMouseEvent(QEvent.Type.MouseButtonPress, local, global_pos,
-                        Qt.MouseButton.LeftButton,
-                        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
-    QCoreApplication.sendEvent(grip, press)
-    step = 1 if dy >= 0 else -1
-    for i in range(1, abs(dy) + 1):
-        position = global_pos + QPointF(0, step * i)
-        move = QMouseEvent(QEvent.Type.MouseMove, local, position,
-                           Qt.MouseButton.NoButton,
-                           Qt.MouseButton.LeftButton,
-                           Qt.KeyboardModifier.NoModifier)
-        QCoreApplication.sendEvent(grip, move)
-    release = QMouseEvent(QEvent.Type.MouseButtonRelease, local,
-                          global_pos + QPointF(0, dy),
-                          Qt.MouseButton.LeftButton,
-                          Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
-    QCoreApplication.sendEvent(grip, release)
-
-
-def _press_and_release(grip: PromptResizeGrip):
-    """A plain click on the grip (press + release, no move)."""
-    local = QPointF(grip.width() / 2, grip.height() / 2)
-    global_pos = grip.mapToGlobal(QPoint(int(local.x()), int(local.y())))
-    press = QMouseEvent(QEvent.Type.MouseButtonPress, local, global_pos,
-                        Qt.MouseButton.LeftButton,
-                        Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
-    QCoreApplication.sendEvent(grip, press)
-    release = QMouseEvent(QEvent.Type.MouseButtonRelease, local, global_pos,
-                          Qt.MouseButton.LeftButton,
-                          Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
-    QCoreApplication.sendEvent(grip, release)
 
 
 # --- Default state -----------------------------------------------------------

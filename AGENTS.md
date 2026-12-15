@@ -1275,6 +1275,11 @@ describes the *older* in-thread design.
 - `AutoCaptioner.update_console_text_edit` treats a bare `\x1b[A` (ANSI cursor
   up) as "replace the last console block" — this is how progress-style output
   is de-duplicated.
+- The console is user-resizable like the prompt box: both use the shared
+  `TextResizeGrip` grip strip class (dragged up/down, height persisted in
+  `prompt_box_height` / `console_box_height`; defaults of 4 lines, minimum
+  of 2). The console and its grip share one container that starts hidden and
+  is revealed with the first console output (`update_console_text_edit`).
 
 ### Designed but unimplemented: cancel that keeps the model warm
 
