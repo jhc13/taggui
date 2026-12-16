@@ -2664,6 +2664,95 @@ class ImageListModel(QAbstractListModel):
             self.dataChanged.emit(self.index(rows[0]),
                                   self.index(rows[1]))
 
+    @Slot(list)
+    def clear_tags(self, image_indices: list[QModelIndex]):
+        """Clear all tags from an explicit set of images, as one undo step.
+
+        The counterpart of the image list's 'Delete Tags' action (and its
+        hotkey). Like `remove_tags_from_images` it targets exactly the given
+        image indices, but empties every image's tag list instead of removing
+        specific tags. Only images that actually have tags are modified and
+        written to disk.
+        """
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
+        image_indices = self._valid_indices(image_indices)
+        if not image_indices:
+            return
+        should_ask_for_confirmation = len(image_indices) > 1
+        self.add_to_undo_stack('Delete Tags', should_ask_for_confirmation)
+        changed_indices = []
+        self._begin_batch_sync()
+        for image_index in image_indices:
+            image: Image = self.data(image_index, Qt.ItemDataRole.UserRole)
+            if not image.tags:
+                # Nothing to clear: skip it (no save, no dataChanged row).
+                continue
+            image.tags = []
+            changed_indices.append(image_index)
+        self.write_images_tags_to_disk(
+            [self.data(index, Qt.ItemDataRole.UserRole)
+             for index in changed_indices])
+        if not changed_indices:
+            self._finish_batch_rows([])
+            self.discard_last_undo_entry()
+            return
+        rows = self._finish_batch_rows([index.row() for index in
+                                        changed_indices])
+        if rows is not None:
+            self.dataChanged.emit(self.index(rows[0]),
+                                  self.index(rows[1]))
+
+    @Slot(list)
+    def clear_descriptions(self, image_indices: list[QModelIndex]):
+        """Clear the descriptions of an explicit set of images, as one undo
+        step.
+
+        The counterpart of the image list's 'Delete Description' action (and
+        its hotkey). Only images that actually have a description are modified
+        and written to disk. This is a description-only change, so it sets
+        `_pending_description_only` (like `update_image_description`) and the
+        tag counter needs no recount.
+        """
+        # A directory load is in progress, so the operation is discarded
+        # (see `write_image_tags_to_disk`).
+        if self.directory_load_worker is not None:
+            return
+        image_indices = self._valid_indices(image_indices)
+        if not image_indices:
+            return
+        should_ask_for_confirmation = len(image_indices) > 1
+        self.add_to_undo_stack('Delete Description',
+                               should_ask_for_confirmation)
+        changed_indices = []
+        self._begin_batch_sync()
+        for image_index in image_indices:
+            image: Image = self.data(image_index, Qt.ItemDataRole.UserRole)
+            if not image.description:
+                # Nothing to clear: skip it (no save, no dataChanged row).
+                continue
+            image.description = ''
+            changed_indices.append(image_index)
+        self.write_images_tags_to_disk(
+            [self.data(index, Qt.ItemDataRole.UserRole)
+             for index in changed_indices])
+        if not changed_indices:
+            self._finish_batch_rows([])
+            self.discard_last_undo_entry()
+            return
+        # Description-only change: the tag counter needs no update (consumed
+        # by `MainWindow.on_image_data_changed`). Set only when something
+        # changed, right before the emit, so it is never left dangling.
+        self._pending_tag_delta = None
+        self._pending_description_only = True
+        rows = self._finish_batch_rows([index.row() for index in
+                                        changed_indices])
+        if rows is not None:
+            self.dataChanged.emit(self.index(rows[0]),
+                                  self.index(rows[1]))
+
     @Slot(str, str, list)
     def rename_tag_in_images(self, old_tag: str, new_tag: str,
                              image_indices: list[QModelIndex]):

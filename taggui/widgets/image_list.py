@@ -643,6 +643,8 @@ class ImageListItemDelegate(QStyledItemDelegate):
 
 class ImageListView(QListView):
     tags_paste_requested = Signal(list, list)
+    tags_clear_requested = Signal(list)
+    descriptions_clear_requested = Signal(list)
     directory_reload_requested = Signal()
 
     def __init__(self, parent, proxy_image_list_model: ProxyImageListModel,
@@ -681,6 +683,18 @@ class ImageListView(QListView):
         self.paste_tags_action.setShortcut('Ctrl+V')
         self.paste_tags_action.triggered.connect(
             self.paste_tags)
+        self.delete_tags_action = self.addAction('Delete Tags')
+        # A Del-based sequence is safe here even though the tag lists handle
+        # bare `Del`/`Backspace`: the window-wide action shortcut consumes the
+        # key press before the focused widget sees it (the same reason the
+        # `Ctrl+Del` above coexists with the tag lists' `Del` handling).
+        self.delete_tags_action.setShortcut('Ctrl+Shift+Del')
+        self.delete_tags_action.triggered.connect(
+            self.delete_tags_from_selected_images)
+        self.delete_description_action = self.addAction('Delete Description')
+        self.delete_description_action.setShortcut('Ctrl+Shift+Backspace')
+        self.delete_description_action.triggered.connect(
+            self.delete_description_from_selected_images)
         self.copy_file_names_action = self.addAction('Copy File Name')
         self.copy_file_names_action.setShortcut('Ctrl+Alt+C')
         self.copy_file_names_action.triggered.connect(
@@ -720,6 +734,8 @@ class ImageListView(QListView):
         self.context_menu.addSeparator()
         self.context_menu.addAction(copy_tags_action)
         self.context_menu.addAction(self.paste_tags_action)
+        self.context_menu.addAction(self.delete_tags_action)
+        self.context_menu.addAction(self.delete_description_action)
         self.context_menu.addAction(self.copy_file_names_action)
         self.context_menu.addAction(self.copy_paths_action)
         self.context_menu.addSeparator()
@@ -995,6 +1011,41 @@ class ImageListView(QListView):
         self.tags_paste_requested.emit(tags, selected_image_indices)
 
     @Slot()
+    def delete_tags_from_selected_images(self):
+        # Clear every tag from the selected images. The confirmation popup is
+        # the guard against accidental deletion (and what makes the hotkey
+        # safe); an empty selection does nothing rather than wiping everything.
+        image_indices = self.get_selected_image_indices()
+        if not image_indices:
+            return
+        count = len(image_indices)
+        reply = get_confirmation_dialog_reply(
+            title='Delete Tags',
+            question=f'Delete all tags from {count} selected '
+                     f'{pluralize("image", count)}?\n\n'
+                     f'This can be undone with Ctrl+Z.')
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.tags_clear_requested.emit(image_indices)
+
+    @Slot()
+    def delete_description_from_selected_images(self):
+        # Clear the description of the selected images. Same confirmation
+        # guard as 'Delete Tags'; an empty selection does nothing.
+        image_indices = self.get_selected_image_indices()
+        if not image_indices:
+            return
+        count = len(image_indices)
+        reply = get_confirmation_dialog_reply(
+            title='Delete Description',
+            question=f'Delete the descriptions of {count} selected '
+                     f'{pluralize("image", count)}?\n\n'
+                     f'This can be undone with Ctrl+Z.')
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.descriptions_clear_requested.emit(image_indices)
+
+    @Slot()
     def copy_selected_image_file_names(self):
         selected_images = self.get_selected_images()
         selected_image_file_names = [image.path.name
@@ -1163,6 +1214,9 @@ class ImageListView(QListView):
             self.proxy_image_list_model.sourceModel()
             .directory_load_worker is not None)
         self.paste_tags_action.setEnabled(not directory_load_in_progress)
+        self.delete_tags_action.setEnabled(not directory_load_in_progress)
+        self.delete_description_action.setEnabled(
+            not directory_load_in_progress)
         self.move_images_action.setEnabled(not directory_load_in_progress)
         self.delete_images_action.setEnabled(not directory_load_in_progress)
         selected_image_count = len(self.selectedIndexes())

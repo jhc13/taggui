@@ -1256,6 +1256,12 @@ class MainWindow(QMainWindow):
             self.refresh_changed_image_files)
         self.image_list.list_view.tags_paste_requested.connect(
             self.image_list_model.add_tags)
+        # 'Delete Tags' / 'Delete Description' (the image list's context-menu
+        # actions and hotkeys): clear the selected images' tags/descriptions.
+        self.image_list.list_view.tags_clear_requested.connect(
+            self.image_list_model.clear_tags)
+        self.image_list.list_view.descriptions_clear_requested.connect(
+            self.image_list_model.clear_descriptions)
         # Connecting the signal directly without `isVisible()` causes the menu
         # item to be unchecked when the widget is an inactive tab.
         self.image_list.visibilityChanged.connect(

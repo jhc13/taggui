@@ -59,7 +59,7 @@ does not):
 
 There is **no** web backend, CI, or package manifest
 (`pyproject.toml`/`setup.py`) — it is a plain script-based app. There **is**
-an in-repo pytest suite (`tests/`, ~950 tests, gated code coverage) —
+an in-repo pytest suite (`tests/`, ~1050 tests, gated code coverage) —
 see "Tests".
 
 ## Running it
@@ -109,7 +109,7 @@ see "Tests".
 
 ## Tests
 
-There is an in-repo pytest suite (`tests/`, 36 test files, ~950 tests,
+There is an in-repo pytest suite (`tests/`, 36 test files, ~1050 tests,
 including 3 `slow` end-to-end pHash-scan tests). It verifies existing
 behavior — it is a regression net, not a spec. The full design, the
 per-module tier plan, and the measured numbers live in
@@ -134,7 +134,7 @@ if it exists).
   **sequential by contract** — process-global QSettings paths, module
   globals, and single-writer SQLite DBs make xdist unsound.
 - **Configuration**: `pytest.ini` (`addopts` = `-ra --cov=taggui
-  --cov-fail-under=74`, the `slow`/`heavy` markers — `slow` still tags the
+  --cov-fail-under=76`, the `slow`/`heavy` markers — `slow` still tags the
   pHash-scan tests, `heavy` is reserved and unused) and `.coveragerc`
   (`source = taggui` — a *directory*, because the app imports as top-level
   modules — with the gate omitting `run_gui.py` and the real-model backends
@@ -206,7 +206,12 @@ taggui/widgets/main_window.py      MainWindow: assembles everything, menus,
 taggui/widgets/image_list.py       Images pane; FilterLineEdit with the pyparsing
                                    filter grammar; the "Sort by" row (nine
                                    fields, persisted — see "Image list"
-                                   sorting); image context menu actions;
+                                   sorting); image context menu actions
+                                   (including the selection-targeted
+                                   "Delete Tags" / "Delete Description"
+                                   clears, `Ctrl+Shift+Del` /
+                                   `Ctrl+Shift+Backspace`, each guarded by a
+                                   confirmation popup);
                                    `trash_images` / `move_images_to_folder`
                                    (shared file-move helpers, also used by the
                                    Find Duplicates dialog)
@@ -222,7 +227,11 @@ taggui/widgets/auto_captioner.py   Auto-Captioner dock: settings form (per-model
                                    owns ModelSubprocessManager
 taggui/widgets/image_viewer.py     Full-resolution image display (background load)
 taggui/models/image_list_model.py  Core data model: Image list, directory load,
-                                   undo/redo, ALL batch tag operations, disk I/O
+                                   undo/redo, ALL batch tag operations
+                                   (including the selection-targeted
+                                   `clear_tags` / `clear_descriptions` behind
+                                   the image list's "Delete Tags" /
+                                   "Delete Description" actions), disk I/O
                                    (reads/writes go through the active storage
                                    backend; syncs duplicate-content images)
 taggui/models/image_storage.py           Storage layer: ImageStorage ABC + TextFileStorage (.txt) and SqliteStorage (SQLite keyed by content hash); schema/migrations, content hashing, DB tag names, import/export, clear/migrate; schema v4 adds the `phash` cache (256-bit pHash + mirror, hex TEXT) and the ignored-similarity group table, v5 drops the pair table an earlier v4 build created, v6 adds the `similarity_kept_images` table the Find Duplicates dialog's Near Duplicates mode remembers its keep picks in
@@ -1034,6 +1043,17 @@ buttons that act on that group alone (see "Per-group Delete/Move" below).
   4. `_finish_batch_rows(changed_rows)` combines the changed rows with the
      deferred duplicate-sync rows, then emit
      `dataChanged(self.index(min), self.index(max))` **once** over them
+- The selection-targeted clears — `clear_tags` / `clear_descriptions` (the
+  image list's "Delete Tags" / "Delete Description" context-menu actions and
+  their `Ctrl+Shift+Del` / `Ctrl+Shift+Backspace` hotkeys, both behind a
+  confirmation popup) — follow the `remove_tags_from_images` pattern instead
+  of the scope pattern: explicit source-model image indices, one undo step,
+  one batched save (`write_images_tags_to_disk`), one combined
+  `dataChanged`. `clear_descriptions` sets `_pending_description_only`
+  (the tag counter skips the recount, as for
+  `update_image_description`); `clear_tags` sets no flag (the handler takes
+  its full-recount branch). Both discard their undo entry when nothing
+  changed and bail out while a directory load is in progress.
 - `Scope` (`ALL_IMAGES` / `FILTERED_IMAGES` / `SELECTED_IMAGES`) and `Location`
   (`CAPTIONS` / `DESCRIPTIONS`) are defined in `image_list_model.py` and used
   by the dialogs.

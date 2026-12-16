@@ -282,6 +282,34 @@ class TestDuplicates:
         # update_image_tags does not push an undo entry (single-image path).
         assert not model.undo_stack
 
+    def test_clear_tags_syncs_copies_in_database_mode(self, image_list_model,
+                                                      load_images, qtbot,
+                                                      db):
+        def populate(directory):
+            source = _seed(directory, 'a.png', ['alpha'])
+            make_duplicate(source, directory / 'b.png')
+
+        model = load_images(populate)
+        a, b = model.images
+        changes = []
+        connect_changes(model, changes)
+        model.clear_tags([model.index(0)])
+        # The edited copy is cleared immediately; its own row is refreshed...
+        assert a.tags == []
+        assert changes == [(0, 0)]
+        _wait_for_saves(model, qtbot)
+        # ...and the save's completion syncs the other copy (one combined
+        # dataChanged for it) and the shared record; the pair is handed to
+        # the dataChanged handler via `_pending_sync_deltas`.
+        assert b.tags == []
+        assert changes == [(0, 0), (1, 1)]
+        assert model._pending_sync_deltas == [(['alpha'], [])]
+        assert _record(db, a.content_hash) == ([], '')
+        assert len(model.undo_stack) == 1
+        assert model.undo_stack[-1].action_name == 'Delete Tags'
+        # One image: undo restores immediately (no confirmation).
+        assert model.undo_stack[-1].should_ask_for_confirmation is False
+
     def test_single_save_does_not_sync_copies_in_text_mode(
             self, make_image_list_model, load_model, db):
         model = make_image_list_model(backend='text')
@@ -757,6 +785,109 @@ class TestBatchOperations:
         _wait_for_saves(model, qtbot)
         assert not model.undo_stack
         assert model.images[0].tags == ['delta', 'alpha', 'charlie']
+
+    def test_clear_tags_empties_tags_as_one_undo_step(self, image_list_model,
+                                                      load_images, qtbot,
+                                                      db):
+        model = load_images(_standard_directory)
+        changes = []
+        connect_changes(model, changes)
+        model.clear_tags([model.index(0), model.index(1)])
+        _wait_for_saves(model, qtbot)
+        assert [image.tags for image in model.images] == [[], [], ['alpha']]
+        # The descriptions are untouched.
+        assert [image.description for image in model.images] == [
+            'desc a', 'desc b', '']
+        # One combined dataChanged over the edited rows (thumbnails are
+        # filtered out by `connect_changes`).
+        assert changes == [(0, 1)]
+        assert len(model.undo_stack) == 1
+        assert model.undo_stack[-1].action_name == 'Delete Tags'
+        # More than one image: undo asks for confirmation (the convention of
+        # the index-targeted operations, `remove_tags_from_images`).
+        assert model.undo_stack[-1].should_ask_for_confirmation is True
+        _assert_saved(model, db)
+        model.undo()
+        _wait_for_saves(model, qtbot)
+        assert [image.tags for image in model.images] == [
+            ['delta', 'alpha', 'charlie'], ['bravo', 'alpha'], ['alpha']]
+
+    def test_clear_tags_noop_discards_its_undo_entry(self, image_list_model,
+                                                     load_images, qtbot):
+        model = load_images(lambda d: _seed(d, 'a.png', [], ''))
+        changes = []
+        connect_changes(model, changes)
+        model.clear_tags([model.index(0)])
+        _wait_for_saves(model, qtbot)
+        # Nothing to clear: no save, no dataChanged, no undo entry.
+        assert not model.undo_stack
+        assert model.images[0].tags == []
+        assert changes == []
+
+    def test_clear_tags_discarded_while_directory_load_is_in_progress(
+            self, image_list_model, load_images, qtbot):
+        model = load_images(_standard_directory)
+        model.directory_load_worker = object()
+        try:
+            model.clear_tags([model.index(0)])
+        finally:
+            model.directory_load_worker = None
+        _wait_for_saves(model, qtbot)
+        assert model.images[0].tags == ['delta', 'alpha', 'charlie']
+        assert not model.undo_stack
+
+    def test_clear_descriptions_empties_descriptions_as_one_undo_step(
+            self, image_list_model, load_images, qtbot, db):
+        model = load_images(_standard_directory)
+        changes = []
+        connect_changes(model, changes)
+        model.clear_descriptions([model.index(0), model.index(1)])
+        # Description-only change: the flag tells the dataChanged handler to
+        # skip the tag-counter recount (consumed by
+        # `MainWindow.on_image_data_changed`).
+        assert model._pending_description_only is True
+        assert model._pending_tag_delta is None
+        _wait_for_saves(model, qtbot)
+        assert [image.description for image in model.images] == ['', '', '']
+        # The tags are untouched.
+        assert [image.tags for image in model.images] == [
+            ['delta', 'alpha', 'charlie'], ['bravo', 'alpha'], ['alpha']]
+        assert changes == [(0, 1)]
+        assert len(model.undo_stack) == 1
+        assert model.undo_stack[-1].action_name == 'Delete Description'
+        # More than one image: undo asks for confirmation.
+        assert model.undo_stack[-1].should_ask_for_confirmation is True
+        _assert_saved(model, db)
+        model.undo()
+        _wait_for_saves(model, qtbot)
+        assert [image.description for image in model.images] == [
+            'desc a', 'desc b', '']
+
+    def test_clear_descriptions_noop_discards_its_undo_entry(
+            self, image_list_model, load_images, qtbot):
+        model = load_images(_standard_directory)
+        changes = []
+        connect_changes(model, changes)
+        # c.png has no description: clearing it changes nothing.
+        model.clear_descriptions([model.index(2)])
+        _wait_for_saves(model, qtbot)
+        assert not model.undo_stack
+        assert model.images[2].description == ''
+        assert changes == []
+        # The flag is only set when something changed (never left dangling).
+        assert model._pending_description_only is False
+
+    def test_clear_descriptions_discarded_while_directory_load_is_in_progress(
+            self, image_list_model, load_images, qtbot):
+        model = load_images(_standard_directory)
+        model.directory_load_worker = object()
+        try:
+            model.clear_descriptions([model.index(0)])
+        finally:
+            model.directory_load_worker = None
+        _wait_for_saves(model, qtbot)
+        assert model.images[0].description == 'desc a'
+        assert not model.undo_stack
 
     def test_rename_tag_in_images_splits_and_collapses(self, image_list_model,
                                                        load_images, qtbot,

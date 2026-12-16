@@ -589,6 +589,168 @@ def test_paste_tags_sanitizes_the_clipboard(load_window_images):
     assert len(model.undo_stack) == 1
 
 
+# --- Delete Tags / Delete Description (context-menu actions + hotkeys) ----------
+
+def _select_view_rows(window, rows):
+    """Select the given source-model rows in the image list's view (the
+    selection lives on the proxy model; the freshly loaded temp directory
+    keeps the rows in creation order)."""
+    view = window.image_list.list_view
+    selection_model = view.selectionModel()
+    for row in rows:
+        selection_model.select(window.proxy_image_list_model.index(row, 0),
+                               QItemSelectionModel.SelectionFlag.Select)
+
+
+def test_delete_tags_action_clears_selected_images(load_window_images):
+    window = load_window_images(lambda d: [make_image(d / 'a.png'),
+                                           make_image(d / 'b.png'),
+                                           make_image(d / 'c.png')])
+    model = window.image_list_model
+    view = window.image_list.list_view
+    # Seed tags in memory (the images load without captions).
+    for image in model.images:
+        image.tags = ['seed']
+    model.images[0].tags = ['alpha', 'beta']
+    model.images[1].tags = ['gamma']
+    # The load selects the first image; select a.png and b.png.
+    _select_view_rows(window, [0, 1])
+    # The stubbed confirmation dialog always answers Yes.
+    view.delete_tags_from_selected_images()
+    assert model.images[0].tags == []
+    assert model.images[1].tags == []
+    # The unselected image is untouched.
+    assert model.images[2].tags == ['seed']
+    assert len(model.undo_stack) == 1
+    assert model.undo_stack[-1].action_name == 'Delete Tags'
+    # Two images selected: undo asks for confirmation.
+    assert model.undo_stack[-1].should_ask_for_confirmation is True
+
+
+def test_delete_description_action_clears_selected_descriptions(
+        load_window_images):
+    window = load_window_images(lambda d: [make_image(d / 'a.png'),
+                                           make_image(d / 'b.png')])
+    model = window.image_list_model
+    view = window.image_list.list_view
+    model.images[0].description = 'desc a'
+    model.images[1].description = 'desc b'
+    _select_view_rows(window, [0])
+    view.delete_description_from_selected_images()
+    assert model.images[0].description == ''
+    # The unselected image is untouched.
+    assert model.images[1].description == 'desc b'
+    assert len(model.undo_stack) == 1
+    assert model.undo_stack[-1].action_name == 'Delete Description'
+    # One image: undo restores immediately (no confirmation).
+    assert model.undo_stack[-1].should_ask_for_confirmation is False
+    # The description-only flag tells the dataChanged handler to skip the
+    # tag-counter recount (consumed by `on_image_data_changed`).
+    assert model._pending_description_only is False
+    assert model._pending_tag_delta is None
+
+
+def test_delete_actions_abort_when_the_confirmation_is_declined(
+        load_window_images, monkeypatch):
+    import widgets.image_list as image_list_module
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    model = window.image_list_model
+    view = window.image_list.list_view
+    model.images[0].tags = ['alpha']
+    model.images[0].description = 'desc a'
+    _select_view_rows(window, [0])
+    calls = []
+
+    def refuse(title, question):
+        calls.append((title, question))
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(image_list_module, 'get_confirmation_dialog_reply',
+                        refuse)
+    view.delete_tags_from_selected_images()
+    view.delete_description_from_selected_images()
+    assert [title for title, _ in calls] == ['Delete Tags',
+                                             'Delete Description']
+    # The popup mentions the undo path.
+    assert 'Ctrl+Z' in calls[0][1]
+    assert 'Ctrl+Z' in calls[1][1]
+    # Aborted: nothing changed, no undo entries.
+    assert model.images[0].tags == ['alpha']
+    assert model.images[0].description == 'desc a'
+    assert not model.undo_stack
+
+
+def test_delete_actions_do_nothing_on_empty_selection(load_window_images,
+                                                      monkeypatch):
+    import widgets.image_list as image_list_module
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    model = window.image_list_model
+    view = window.image_list.list_view
+    model.images[0].tags = ['alpha']
+    calls = []
+    monkeypatch.setattr(
+        image_list_module, 'get_confirmation_dialog_reply',
+        lambda title, question: calls.append((title, question))
+        or QMessageBox.StandardButton.Yes)
+    # The load selects the first image; clear the selection first.
+    view.selectionModel().clearSelection()
+    view.delete_tags_from_selected_images()
+    view.delete_description_from_selected_images()
+    # No popup at all, nothing changed.
+    assert calls == []
+    assert model.images[0].tags == ['alpha']
+    assert not model.undo_stack
+
+
+def test_delete_actions_menu_placement_shortcuts_and_load_guard(
+        load_window_images):
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    view = window.image_list.list_view
+    # Both actions are in the context menu, right after Paste Tags.
+    menu_texts = [action.text() for action in view.context_menu.actions()]
+    assert (menu_texts.index('Delete Tags')
+            == menu_texts.index('Paste Tags') + 1)
+    assert (menu_texts.index('Delete Description')
+            == menu_texts.index('Delete Tags') + 1)
+    # The hotkeys.
+    assert view.delete_tags_action.shortcut().toString() == 'Ctrl+Shift+Del'
+    assert (view.delete_description_action.shortcut().toString()
+            == 'Ctrl+Shift+Backspace')
+    # Both are disabled while a directory load is in progress.
+    model = window.image_list_model
+    model.directory_load_worker = object()
+    try:
+        view.update_context_menu_actions()
+        assert not view.delete_tags_action.isEnabled()
+        assert not view.delete_description_action.isEnabled()
+    finally:
+        model.directory_load_worker = None
+        view.update_context_menu_actions()
+    assert view.delete_tags_action.isEnabled()
+    assert view.delete_description_action.isEnabled()
+
+
+def test_delete_tags_hotkey_fires_window_wide(load_window_images, qtbot):
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    model = window.image_list_model
+    view = window.image_list.list_view
+    model.images[0].tags = ['alpha']
+    # Focus another pane: the action shortcut is window-wide (added via
+    # `QWidget.addAction`, the same mechanism as Ctrl+I), so the key press
+    # triggers the action wherever the focus is — and it consumes the key
+    # press before the focused widget sees it.
+    filter_box = window.image_list.filter_line_edit
+    filter_box.setFocus()
+    qtbot.keyClick(filter_box, Qt.Key.Key_Delete,
+                   Qt.ControlModifier | Qt.ShiftModifier)
+    # The stubbed confirmation answers Yes; the selected image's tags are
+    # cleared, one undo entry, and the tag pane reflects the new state.
+    assert model.images[0].tags == []
+    assert len(model.undo_stack) == 1
+    assert model.undo_stack[-1].action_name == 'Delete Tags'
+    assert window.image_tag_list_model.stringList() == []
+
+
 # --- Auto-Captioner run start / finish ------------------------------------------
 
 def test_generate_captions_with_no_selection_starts_nothing(main_window):
