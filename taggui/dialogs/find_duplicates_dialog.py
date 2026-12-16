@@ -766,7 +766,11 @@ class _PhashScanTask(QObject, QRunnable):
             raise ScanCancelled()
 
         present = [k for k in range(count) if phashes[k] is not None]
-        skipped += count - len(present)
+        # Count the images (not the distinct contents) whose pHash could
+        # not be computed — the status note reports skipped images, and N
+        # byte-identical copies of one unhashable content are N images.
+        skipped += sum(len(by_hash[keys[k]]) for k in range(count)
+                       if phashes[k] is None)
         if len(present) < 2:
             self._emit_finished(self._empty_result(skipped))
             return
@@ -1625,6 +1629,16 @@ class FindDuplicatesDialog(QDialog):
         progress.canceled.connect(scanner.cancel)
         QThreadPool.globalInstance().start(scanner)
 
+    def _hide_progress_dialog(self, progress: QProgressDialog | None):
+        """Hide and destroy a scan's progress dialog. It is parented to the
+        dialog, so without deleting it one hidden dialog would accumulate
+        per "Scan" press (the dialog encourages repeated scans — slider
+        tweaks, "Scan again" after destructive actions, mode switches)."""
+        if progress is None:
+            return
+        progress.reset()
+        progress.deleteLater()
+
     @Slot(int, int)
     def _on_scan_progress(self, done: int, total: int):
         progress = self._progress_dialog
@@ -1648,8 +1662,7 @@ class FindDuplicatesDialog(QDialog):
         # rely on progress.wasCanceled() here, because closing/resetting a
         # QProgressDialog itself counts as a cancel.
         if scanner.cancelled:
-            if progress is not None:
-                progress.reset()
+            self._hide_progress_dialog(progress)
             self._set_scan_controls_enabled(True)
             self._apply_pending_model_change()
             self.status_label.setText('Scan cancelled.')
@@ -1684,8 +1697,7 @@ class FindDuplicatesDialog(QDialog):
             self._model_change_pending = False
             self._update_scope_count_label()
         self._apply_grouping()
-        if progress is not None:
-            progress.reset()
+        self._hide_progress_dialog(progress)
         self._set_scan_controls_enabled(True)
 
     @Slot(list, int)
@@ -1702,8 +1714,7 @@ class FindDuplicatesDialog(QDialog):
         # rely on progress.wasCanceled() here, because closing/resetting a
         # QProgressDialog itself counts as a cancel.
         if scanner.cancelled:
-            if progress is not None:
-                progress.reset()
+            self._hide_progress_dialog(progress)
             self._set_scan_controls_enabled(True)
             self._apply_pending_model_change()
             self.status_label.setText('Scan cancelled.')
@@ -1730,8 +1741,7 @@ class FindDuplicatesDialog(QDialog):
             self._model_change_pending = False
             self._update_scope_count_label()
         self._apply_grouping()
-        if progress is not None:
-            progress.reset()
+        self._hide_progress_dialog(progress)
         self._set_scan_controls_enabled(True)
 
     @Slot(str)
@@ -1743,8 +1753,7 @@ class FindDuplicatesDialog(QDialog):
         self._scanner = None
         self._progress_dialog = None
         self._set_scan_controls_enabled(True)
-        if progress is not None:
-            progress.reset()
+        self._hide_progress_dialog(progress)
         if scanner.cancelled:
             self.status_label.setText(message)
             self._apply_pending_model_change()
@@ -2231,7 +2240,11 @@ class FindDuplicatesDialog(QDialog):
                     'image': copy,
                     'hash': content_hash,
                     'distance': member_distance,
-                    'mirrored': mirrored,
+                    # The per-copy flag, not the group-level pair flag: a
+                    # byte-identical extra copy of the representative is
+                    # distance 0 and never "mirrored" (the group-level flag
+                    # belongs to the member's own pair with the seed).
+                    'mirrored': member_mirrored,
                 })
         return _SimilarGroup(self, seed_hash, group_key, ignored,
                              group_members)
@@ -3075,6 +3088,10 @@ class FindDuplicatesDialog(QDialog):
         menu.addAction('Open in image list',
                        lambda: self.open_in_image_list(_member_image(member)))
         menu.exec(global_pos)
+        # The menu is parented to the dialog, so it would otherwise live
+        # until the dialog closes: one hidden QMenu would accumulate per
+        # right-click. Schedule its deletion now that it is done.
+        menu.deleteLater()
 
     def set_group_ignored(self, group, group_cards, ignored: bool):
         """Persistently ignore (or un-ignore) a group and apply the state
@@ -3390,16 +3407,31 @@ class FindDuplicatesDialog(QDialog):
         tags_by_row = (self._merge_tags_by_row(pairs, lookup)
                        if self._merge_enabled() else {})
         tagged_count = 0
+        already_tagged_count = 0
         for _kept, others in pairs:
             for member in others:
                 entry = lookup.get(member.path)
-                if entry is not None:
-                    tags_by_row.setdefault(entry[0], []).append(
-                        _DUPLICATE_TAG)
-                    tagged_count += 1
+                if entry is None:
+                    continue
+                # `add_tags_per_image` skips a tag an image already has
+                # (case-insensitively), so only the images without it are
+                # actually tagged — count those, not every lookup hit
+                # (pressing the action twice would otherwise claim a second
+                # tagging that changed nothing).
+                if any(tag.casefold() == _DUPLICATE_TAG.casefold()
+                       for tag in entry[1].tags):
+                    already_tagged_count += 1
+                    continue
+                tags_by_row.setdefault(entry[0], []).append(_DUPLICATE_TAG)
+                tagged_count += 1
         if not tags_by_row:
-            self.status_label.setText(
-                'None of these images are loaded any more. Scan again.')
+            if already_tagged_count:
+                self.status_label.setText(
+                    f'{pluralize("Image", already_tagged_count)} already '
+                    f'tagged "{_DUPLICATE_TAG}". Nothing was changed.')
+            else:
+                self.status_label.setText(
+                    'None of these images are loaded any more. Scan again.')
             return
         self._add_tags_by_row(tags_by_row, 'Tag Duplicates')
         self.status_label.setText(

@@ -49,14 +49,25 @@ DIRECTORY_LOAD_CHUNK_SIZE = 250
 def get_file_paths(directory_path: Path) -> set[Path]:
     """
     Recursively get all file paths in a directory, including those in
-    subdirectories.
+    subdirectories. A symlinked directory that points back at an
+    already-visited directory is not followed again, so a symlink cycle
+    cannot recurse forever (the load would otherwise fail with a
+    RecursionError and come up empty).
     """
     file_paths = set()
-    for path in directory_path.iterdir():
-        if path.is_file():
-            file_paths.add(path)
-        elif path.is_dir():
-            file_paths.update(get_file_paths(path))
+    visited: set[str] = set()
+    pending = [directory_path]
+    while pending:
+        path = pending.pop()
+        marker = os.path.realpath(path)
+        if marker in visited:
+            continue
+        visited.add(marker)
+        for child in path.iterdir():
+            if child.is_file():
+                file_paths.add(child)
+            elif child.is_dir():
+                pending.append(child)
     return file_paths
 
 
@@ -68,7 +79,13 @@ def get_image_dimensions(image_path: Path) -> tuple[int, int] | None:
     """
     dimensions = None
     try:
-        dimensions = imagesize.get(image_path)
+        # `exif_rotation=False`: the Exif orientation is applied by the
+        # block below, from one authority (exifread) for every format.
+        # imagesize's own rotation (its default) already swaps the axes
+        # for JPEG/TIFF/HEIF, which would double-apply here — an
+        # orientation-6 photo would report its raw (stored) dimensions
+        # instead of its display dimensions.
+        dimensions = imagesize.get(image_path, exif_rotation=False)
         # Check the Exif orientation tag and rotate the dimensions if
         # necessary.
         with open(image_path, 'rb') as image_file:
@@ -1487,9 +1504,12 @@ class ImageListModel(QAbstractListModel):
                 self.endInsertRows()
         # The removals and additions shifted the rows: rebuild the path ->
         # row map (the updates below and consumers such as the image list
-        # widget's selection restore look rows up through it).
-        self._path_to_row = {image.path: row
-                             for row, image in enumerate(self.images)}
+        # widget's selection restore look rows up through it). Updates alone
+        # do not shift rows, so a refresh without them keeps the map as it
+        # is — rebuilding it is an O(n) pass every refresh.
+        if structure_changed:
+            self._path_to_row = {image.path: row
+                                 for row, image in enumerate(self.images)}
 
         # Updates: files whose content (and, in text-file mode, whose
         # caption file) changed on disk.
@@ -2175,6 +2195,10 @@ class ImageListModel(QAbstractListModel):
         """
         Find and replace arbitrary text in captions, within and across tag
         boundaries, or in descriptions.
+
+        Raises whatever `re.sub` raises for an invalid replacement text in
+        regex mode (a bad group reference, say) — before anything is
+        changed, so a failure never leaves the operation half-applied.
         """
         # A directory load is in progress, so the operation is discarded
         # (see `write_image_tags_to_disk`).
@@ -2182,10 +2206,14 @@ class ImageListModel(QAbstractListModel):
             return
         if not find_text:
             return
-        self.add_to_undo_stack(action_name='Find and Replace',
-                               should_ask_for_confirmation=True)
-        changed_image_indices = []
-        self._begin_batch_sync()
+        # Every replacement is computed first, before any state changes:
+        # in regex mode the replacement text is a `re.sub` template, and an
+        # invalid one (a group reference the pattern has no, say) raises
+        # here — before the undo entry is pushed and the batch sync is
+        # entered, so a failure leaves nothing half-applied (an exception
+        # between `_begin_batch_sync` and `_finish_batch_rows` would stick
+        # the batch depth and defer every later duplicate refresh forever).
+        planned = []
         for image_index, image in enumerate(self.images):
             if not self.is_image_in_scope(scope, image_index, image):
                 continue
@@ -2202,11 +2230,26 @@ class ImageListModel(QAbstractListModel):
                 if find_text not in text:
                     continue
                 text = text.replace(find_text, replace_text)
+            planned.append((image_index, image, text))
+        if not planned:
+            # Nothing matched: do not push an undo entry for a no-op (the
+            # same as `rename_tags` / `delete_tags` do).
+            return
+        self.add_to_undo_stack(action_name='Find and Replace',
+                               should_ask_for_confirmation=True)
+        changed_image_indices = []
+        self._begin_batch_sync()
+        for image_index, image, text in planned:
             changed_image_indices.append(image_index)
             if location == Location.DESCRIPTIONS:
                 image.description = text
             else:
-                image.tags = text.split(self.tag_separator)
+                # Empty pieces are dropped (a replacement that empties a
+                # tag leaves a dangling separator): every other load path
+                # strips them, so the in-memory tags must round-trip to
+                # what the caption file reads back.
+                image.tags = [tag for tag in text.split(self.tag_separator)
+                              if tag]
         self.write_images_tags_to_disk(
             [self.images[i] for i in changed_image_indices])
         rows = self._finish_batch_rows(changed_image_indices)
@@ -2238,6 +2281,11 @@ class ImageListModel(QAbstractListModel):
                 changed_image_indices.append(image_index)
         self.write_images_tags_to_disk(
             [self.images[i] for i in changed_image_indices])
+        if not changed_image_indices:
+            # Nothing was sorted: discard the undo entry (no dead entry).
+            self._finish_batch_rows([])
+            self.discard_last_undo_entry()
+            return
         rows = self._finish_batch_rows(changed_image_indices)
         if rows is not None:
             self.dataChanged.emit(self.index(rows[0]),
@@ -2273,6 +2321,11 @@ class ImageListModel(QAbstractListModel):
                 changed_image_indices.append(image_index)
         self.write_images_tags_to_disk(
             [self.images[i] for i in changed_image_indices])
+        if not changed_image_indices:
+            # Nothing was sorted: discard the undo entry (no dead entry).
+            self._finish_batch_rows([])
+            self.discard_last_undo_entry()
+            return
         rows = self._finish_batch_rows(changed_image_indices)
         if rows is not None:
             self.dataChanged.emit(self.index(rows[0]),
@@ -2291,13 +2344,21 @@ class ImageListModel(QAbstractListModel):
         for image_index, image in enumerate(self.images):
             if len(image.tags) < 2:
                 continue
-            changed_image_indices.append(image_index)
+            old_caption = self.tag_separator.join(image.tags)
             if do_not_reorder_first_tag:
                 image.tags = [image.tags[0]] + list(reversed(image.tags[1:]))
             else:
                 image.tags = list(reversed(image.tags))
+            if self.tag_separator.join(image.tags) != old_caption:
+                changed_image_indices.append(image_index)
         self.write_images_tags_to_disk(
             [self.images[i] for i in changed_image_indices])
+        if not changed_image_indices:
+            # Nothing changed (e.g. palindromic tags): discard the undo
+            # entry (no dead entry).
+            self._finish_batch_rows([])
+            self.discard_last_undo_entry()
+            return
         rows = self._finish_batch_rows(changed_image_indices)
         if rows is not None:
             self.dataChanged.emit(self.index(rows[0]),
@@ -2316,15 +2377,23 @@ class ImageListModel(QAbstractListModel):
         for image_index, image in enumerate(self.images):
             if len(image.tags) < 2:
                 continue
-            changed_image_indices.append(image_index)
+            old_caption = self.tag_separator.join(image.tags)
             if do_not_reorder_first_tag:
                 first_tag, *remaining_tags = image.tags
                 random.shuffle(remaining_tags)
                 image.tags = [first_tag] + remaining_tags
             else:
                 random.shuffle(image.tags)
+            if self.tag_separator.join(image.tags) != old_caption:
+                changed_image_indices.append(image_index)
         self.write_images_tags_to_disk(
             [self.images[i] for i in changed_image_indices])
+        if not changed_image_indices:
+            # Nothing changed (e.g. identical tags): discard the undo entry
+            # (no dead entry).
+            self._finish_batch_rows([])
+            self.discard_last_undo_entry()
+            return
         rows = self._finish_batch_rows(changed_image_indices)
         if rows is not None:
             self.dataChanged.emit(self.index(rows[0]),
@@ -2337,6 +2406,12 @@ class ImageListModel(QAbstractListModel):
         # A directory load is in progress, so the operation is discarded
         # (see `write_image_tags_to_disk`).
         if self.directory_load_worker is not None:
+            return
+        # Empty entries would duplicate an image's existing empty tag (the
+        # Batch Reorder dialog's split keeps them for text like ",,"), so
+        # never move them.
+        tags_to_move = [tag for tag in tags_to_move if tag]
+        if not tags_to_move:
             return
         self.add_to_undo_stack(action_name='Move Tags to Front',
                                should_ask_for_confirmation=True)
@@ -2357,6 +2432,11 @@ class ImageListModel(QAbstractListModel):
                 changed_image_indices.append(image_index)
         self.write_images_tags_to_disk(
             [self.images[i] for i in changed_image_indices])
+        if not changed_image_indices:
+            # Nothing matched: discard the undo entry (no dead entry).
+            self._finish_batch_rows([])
+            self.discard_last_undo_entry()
+            return
         rows = self._finish_batch_rows(changed_image_indices)
         if rows is not None:
             self.dataChanged.emit(self.index(rows[0]),
@@ -2668,13 +2748,19 @@ class ImageListModel(QAbstractListModel):
                 for image_tag in image.tags:
                     if pattern.fullmatch(image_tag):
                         self._note_rename(renames, image_tag, [new_tag])
-                image.tags = [new_tag if pattern.fullmatch(image_tag)
-                              else image_tag for image_tag in image.tags]
+                # Collapse duplicates: a rename target the image already has
+                # would otherwise appear twice (inflating the token count and
+                # the tag counter), like `rename_tag_in_images` and
+                # `add_tags_per_image` do.
+                image.tags = list(dict.fromkeys(
+                    new_tag if pattern.fullmatch(image_tag)
+                    else image_tag for image_tag in image.tags))
             else:
                 if not any(old_tag in image.tags for old_tag in old_tags):
                     continue
-                image.tags = [new_tag if image_tag in old_tags else image_tag
-                              for image_tag in image.tags]
+                image.tags = list(dict.fromkeys(
+                    new_tag if image_tag in old_tags else image_tag
+                    for image_tag in image.tags))
             changed_image_indices.append(image_index)
         self.write_images_tags_to_disk(
             [self.images[i] for i in changed_image_indices])

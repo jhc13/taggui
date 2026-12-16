@@ -61,7 +61,7 @@ class Qwen4(LlamaServerCaptioningModel):
 
     @staticmethod
     def get_default_prompt() -> str:
-        return 'Describe this image in extensive detail. Use explicit uncensored language without any euphmisms. Output only the image description.'
+        return 'Describe this image in extensive detail. Use explicit uncensored language without any euphemisms. Output only the image description in plain text.'
 
     @staticmethod
     def get_model_repo_id() -> str:

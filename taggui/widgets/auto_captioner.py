@@ -1321,6 +1321,12 @@ class AutoCaptioner(QDockWidget):
     @Slot()
     def _on_captioning_thread_finished(self):
         self.set_is_captioning(False)
+        # The run's last console message may have been a bare cursor-up
+        # ('\x1b[A'), which leaves the replace-last-block flag set: a later
+        # unrelated message (an eject message, say) would then delete the
+        # previous run's last block instead of appending. Reset it so the
+        # flag only ever spans one run.
+        self.replace_last_console_text_edit_block = False
         # Re-enable the button as "Start" once the run is over — except
         # while a directory load is in flight, when a load-triggered
         # cancel raced the load's start: then the load's end re-enables
@@ -1331,6 +1337,14 @@ class AutoCaptioner(QDockWidget):
             self.start_cancel_button.setEnabled(True)
         else:
             self.start_cancel_button.setEnabled(False)
+
+    @Slot()
+    def _clear_console_text_edit(self):
+        self.console_text_edit.clear()
+        # A cleared console has no last block to replace: reset the flag so
+        # a stale one from the previous run cannot eat into the new run's
+        # output.
+        self.replace_last_console_text_edit_block = False
 
     @Slot(str)
     def update_console_text_edit(self, text: str):
@@ -1375,6 +1389,22 @@ class AutoCaptioner(QDockWidget):
     def generate_captions(self):
         selected_image_indices = self.image_list.get_selected_image_indices()
         selected_image_count = len(selected_image_indices)
+        if selected_image_count == 0:
+            # Nothing is selected: there is nothing to caption. Loading the
+            # model for an empty run would be wasted work (for a first run,
+            # potentially a large download), and the undo entry and the
+            # captioning state would describe an operation that does
+            # nothing.
+            return
+        # Resolve the images now, while the indices are guaranteed fresh:
+        # the confirmation dialog's nested event loop below can deliver an
+        # in-flight refresh that shifts the rows, and indices captured here
+        # would then point at different images (or past the end) when the
+        # thread resolves them. The Image objects are stable references,
+        # independent of the model rows.
+        selected_images = [
+            self.image_list_model.data(image_index, Qt.ItemDataRole.UserRole)
+            for image_index in selected_image_indices]
         show_alert_when_finished = False
         if selected_image_count > 1:
             confirmation_dialog = CaptionMultipleImagesDialog(
@@ -1406,12 +1436,12 @@ class AutoCaptioner(QDockWidget):
         models_directory_path = (Path(models_directory_path)
                                  if models_directory_path else None)
         self.captioning_thread = CaptioningThread(
-            self, self.image_list_model, selected_image_indices,
+            self, self.image_list_model, selected_images,
             caption_settings, tag_separator, models_directory_path)
         self.captioning_thread.text_outputted.connect(
             self.update_console_text_edit)
         self.captioning_thread.clear_console_text_edit_requested.connect(
-            self.console_text_edit.clear)
+            self._clear_console_text_edit)
         self.captioning_thread.caption_generated.connect(
             self.caption_generated)
         self.captioning_thread.progress_bar_update_requested.connect(

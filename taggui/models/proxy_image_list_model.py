@@ -7,6 +7,11 @@ from models.image_list_model import ImageListModel
 from utils.clip_tokenizer import ClipTokenizer
 from utils.image import Image
 
+# Upper bound for the memoized `tokens:` counts (see `_token_count_cache`):
+# the cache only ever serves repeated filter passes, so clearing it when
+# full is cheaper than evicting single entries.
+_TOKEN_COUNT_CACHE_MAX = 10_000
+
 
 class ProxyImageListModel(QSortFilterProxyModel):
     def __init__(self, image_list_model: ImageListModel,
@@ -21,6 +26,13 @@ class ProxyImageListModel(QSortFilterProxyModel):
         # the same content are shown (content-based, so it works in both
         # storage modes).
         self.filter_duplicates: bool = False
+        # Memoized `tokens:` counts keyed by the caption text they were
+        # computed from: every keystroke of the filter line edit re-runs the
+        # filter over all rows, and tokenizing costs ~50 µs per caption (a
+        # full pass over 20k images would otherwise cost about a second per
+        # keystroke). Keyed by text, not path, so identical captions across
+        # images share one entry; a changed caption is simply a new key.
+        self._token_count_cache: dict[str, int] = {}
 
     def does_image_match_filter(self, image: Image,
                                 filter_: list | str) -> bool:
@@ -68,8 +80,14 @@ class ProxyImageListModel(QSortFilterProxyModel):
             number_to_compare = len(caption)
         elif filter_[0] == 'tokens':
             caption = self.tag_separator.join(image.tags)
+            token_count = self._token_count_cache.get(caption)
             # Subtract 2 for the `<|startoftext|>` and `<|endoftext|>` tokens.
-            number_to_compare = len(self.tokenizer(caption).input_ids) - 2
+            if token_count is None:
+                token_count = len(self.tokenizer(caption).input_ids) - 2
+                if len(self._token_count_cache) >= _TOKEN_COUNT_CACHE_MAX:
+                    self._token_count_cache.clear()
+                self._token_count_cache[caption] = token_count
+            number_to_compare = token_count
         return comparison_operator(number_to_compare, int(filter_[2]))
 
     def filterAcceptsRow(self, source_row: int,

@@ -40,11 +40,12 @@ from pathlib import Path
 
 import pytest
 from PIL import Image as PilImage
-from PySide6.QtCore import (QCoreApplication, QEvent, QSize, QThreadPool,
-                            Qt)
+from PySide6.QtCore import (QCoreApplication, QEvent, QPoint, QSize,
+                            QThreadPool, Qt)
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QCheckBox, QRadioButton
+from PySide6.QtWidgets import (QApplication, QCheckBox, QProgressDialog,
+                               QRadioButton)
 
 import dialogs.find_duplicates_dialog as fdd
 from dialogs.find_duplicates_dialog import (
@@ -422,6 +423,45 @@ class TestDuplicateScanTask:
         task.run()
         assert task.cancelled
         assert result == [([], 0)]  # the loop breaks before any grouping
+
+
+class TestPhashScanSkippedCounting:
+    # Regression (D-B5): the Near Duplicates scan counts skipped *images*,
+    # not distinct contents. `count - len(present)` counted one unhashable
+    # content once, so N byte-identical copies of a file that cannot be
+    # decoded under-reported the skipped count (the status note says
+    # "N images were skipped").
+
+    def test_every_copy_of_unhashable_content_is_counted(
+            self, tmp_path, monkeypatch):
+        u1 = make_image(tmp_path / 'u1.png')
+        u2 = make_duplicate(u1, tmp_path / 'u2.png')  # same bytes, same hash
+        h1 = make_image(tmp_path / 'h1.png')
+        h2 = make_image(tmp_path / 'h2.png')
+        images = [_dup_image(u1, 'u'), _dup_image(u2, 'u'),
+                  _dup_image(h1, 'h1'), _dup_image(h2, 'h2')]
+
+        # 'u' cannot be decoded; the two distinct contents hash to the
+        # same (trivial) pHash, so they link at distance 0.
+        unhashable = {u1, u2}
+        monkeypatch.setattr(fdd, 'compute_phash',
+                            lambda path: None if path in unhashable else 0)
+
+        registry: set = set()
+        task = fdd._PhashScanTask(images, 1, registry, [0, 1, 2, 3], 6,
+                                  False, tmp_path / 'db.sqlite3')
+        results = []
+        task.finished.connect(results.append)
+        task.run()
+
+        result = results[0]
+        # Both copies of 'u' are skipped images (the pre-fix code counted
+        # the unhashable *content* once).
+        assert result['skipped'] == 2
+        # The two hashable contents are present and linked.
+        assert result['hashes_keys'] == ['h1', 'h2']
+        assert result['neighbors'] == [[(1, 0, False)], [(0, 0, False)]]
+        assert task not in registry  # the task removes itself
 
 
 # --- The dialog: construction and the Duplicates mode -------------------------
@@ -1278,6 +1318,30 @@ class TestDuplicatesAutoScan:
         assert not dialog.tag_button.isEnabled()  # sqlite mode
         assert dialog._reloads == []
 
+    def test_progress_dialog_is_destroyed_after_each_scan(
+            self, make_dialog, load_images, tmp_path):
+        # Every scan parents a QProgressDialog to the dialog. When it
+        # finishes it is hidden AND destroyed, so repeated scans (the
+        # dialog encourages them: slider tweaks, "Scan again" after
+        # destructive actions) do not accumulate hidden dialogs.
+        model, _base, _copy, _unique = _loaded_model(load_images)
+        dialog = make_dialog(model)
+        dialog.show()
+        _wait_for_scanner(dialog)
+        QApplication.processEvents()
+        QCoreApplication.instance().sendPostedEvents(
+            None, QEvent.Type.DeferredDelete)
+        assert dialog._progress_dialog is None
+        assert dialog.findChildren(QProgressDialog) == []
+
+        dialog.start_scan()
+        _wait_for_scanner(dialog)
+        QApplication.processEvents()
+        QCoreApplication.instance().sendPostedEvents(
+            None, QEvent.Type.DeferredDelete)
+        assert dialog._progress_dialog is None
+        assert dialog.findChildren(QProgressDialog) == []
+
     def test_no_images_status(self, make_dialog, image_list_model):
         dialog = make_dialog(image_list_model)
         assert not dialog._auto_scan_pending  # nothing to scan
@@ -1471,6 +1535,44 @@ class TestDuplicatesRendering:
         other_label = labels[base.path]
         assert copy_label.text() == '<b>Kept</b>'
         assert other_label.text() == 'Identical file'
+
+    def test_card_menu_is_deleted_after_closing(self, scanned_dialog,
+                                                monkeypatch):
+        # The card menu is parented to the dialog, so without an explicit
+        # deleteLater one hidden QMenu would accumulate per right-click.
+        # The real `exec()` is modal (it would block the test), so the
+        # menu class is replaced with a fake that records the calls —
+        # the module's name binding, the pattern `stubbed_dialogs` uses.
+        dialog, _model, _base, _copy = scanned_dialog
+        group_cards = dialog._group_cards[0]
+        member = next(member for _widget, member in
+                      group_cards.keep_widgets)
+
+        class FakeMenu:
+            constructed = []
+
+            def __init__(self, parent=None):
+                self.deleted = False
+                self.executed_at = None
+                FakeMenu.constructed.append(self)
+
+            def addAction(self, text, slot=None):
+                pass
+
+            def exec(self, pos=None):
+                self.executed_at = pos
+
+            def deleteLater(self):
+                self.deleted = True
+
+        monkeypatch.setattr(fdd, 'QMenu', FakeMenu)
+        dialog._show_card_menu(member, group_cards, QPoint(10, 10))
+
+        menu = FakeMenu.constructed[-1]
+        assert menu.executed_at == QPoint(10, 10)
+        # `exec` returning schedules the deletion (the fix): before it the
+        # menu lived until the dialog closed.
+        assert menu.deleted
 
     def test_large_group_more_tile(self, make_dialog, image_list_model,
                                    qtbot, tmp_path):
@@ -3353,6 +3455,23 @@ class TestDestructiveActions:
         assert dialog.status_label.text() == (
             'Tagged 1 similar image as "duplicate". '
             'Nothing was deleted.')
+
+    def test_tag_others_twice_reports_already_tagged(self, make_dialog,
+                                                     load_images,
+                                                     stubbed_dialogs):
+        # `add_tags_per_image` skips a tag an image already has (case-
+        # insensitively), so a second press changes nothing: it must not
+        # claim a second tagging and must not push an undo entry.
+        dialog, model, _group, _group_cards = _near_pair_dialog(
+            make_dialog, load_images)
+        dialog.tag_others()
+        undo_count = len(model.undo_stack)
+
+        dialog.tag_others()
+
+        assert len(model.undo_stack) == undo_count
+        assert dialog.status_label.text() == (
+            'Image already tagged "duplicate". Nothing was changed.')
 
     def test_actions_without_targets_warn(self, make_dialog, load_images,
                                           monkeypatch, stubbed_dialogs):

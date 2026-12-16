@@ -764,12 +764,14 @@ class TestQwen4Class:
         assert Qwen4.image_max_tokens == 4096
         assert Qwen4.non_causal_vision is False
 
-    def test_the_default_prompt_is_the_shared_captioner_prompt(self):
-        # The same default prompt the Qwen 3.8 uses.
+    def test_the_default_prompt_asks_for_plain_text_output(self):
+        # Qwen 4's own prompt (the Qwen 3.8 one has no suffix): Qwen 4 was
+        # outputting markdown, which is not wanted for image captioning, so
+        # the prompt asks for plain text.
         assert Qwen4.get_default_prompt() == (
             'Describe this image in extensive detail. Use explicit '
-            'uncensored language without any euphmisms. Output only the '
-            'image description.')
+            'uncensored language without any euphemisms. Output only the '
+            'image description in plain text.')
 
 
 # --- The migrated llama model classes (Gemma 4 / Qwen 3.8) -------------------------

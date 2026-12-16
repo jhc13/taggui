@@ -14,6 +14,7 @@ import io
 import json
 import subprocess
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -399,6 +400,36 @@ def test_extract_archive_handles_zip(tmp_path):
     llama_runtime.extract_archive(archive, destination)
     assert (destination / 'llama-server.exe').exists()
     assert (destination / 'cuda.dll').exists()
+
+
+def test_extract_archive_stages_next_to_the_destination(tmp_path,
+                                                         monkeypatch):
+    # Regression (B2/O3): the staging folder sits next to the destination,
+    # not in the system temp dir — the CUDA archives are several hundred MiB,
+    # and staging on the same file system turns every merge step into a
+    # rename instead of a full copy.
+    archive = tmp_path / 'build.zip'
+    with zipfile.ZipFile(archive, 'w') as zip_handle:
+        zip_handle.writestr('root/llama-server', b'MZ')
+    destination = tmp_path / 'dest'
+    staged = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def spy_mkdtemp(*args, **kwargs):
+        path = real_mkdtemp(*args, **kwargs)
+        staged.append(Path(path))
+        return path
+
+    monkeypatch.setattr(tempfile, 'mkdtemp', spy_mkdtemp)
+    llama_runtime.extract_archive(archive, destination)
+
+    # Staged under the destination's parent (not the system temp), and the
+    # staging folder is cleaned up afterwards.
+    assert len(staged) == 1
+    assert staged[0].parent == destination.parent
+    assert staged[0].name.startswith('.llama-extract-')
+    assert not staged[0].exists()
+    assert (destination / 'llama-server').read_bytes() == b'MZ'
 
 
 def test_extract_archive_merges_and_keeps_first_on_collision(tmp_path):

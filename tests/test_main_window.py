@@ -12,8 +12,8 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import QItemSelectionModel, Qt
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from tests.helpers import make_image
 
@@ -558,3 +558,184 @@ def test_update_image_tags_undo_action_names(main_window, tmp_path, qtbot,
     assert model.undo_stack[-1].action_name == action
     # The undo entry captured the pre-change state.
     assert model.undo_stack[-1].tags == [list(file_tags)]
+
+
+# --- Paste Tags (clipboard sanitization) ------------------------------------------
+
+def test_paste_tags_sanitizes_the_clipboard(load_window_images):
+    """Paste sanitizes the clipboard like the manual tag-add box does:
+    strip, drop empties (an empty clipboard must not add an empty tag),
+    and split on newlines as well ("Copy Tags" writes one caption per
+    line, so pasting it back must yield the tags it was copied from)."""
+    window = load_window_images(lambda d: [make_image(d / 'a.png')])
+    model = window.image_list_model
+    view = window.image_list.list_view
+    # Select the one image (a multi-selection would ask for confirmation).
+    view.selectionModel().select(
+        window.proxy_image_list_model.index(0, 0),
+        QItemSelectionModel.SelectionFlag.Select)
+
+    clipboard = QApplication.clipboard()
+    clipboard.setText(' cat, dog, \n\n bird ')
+    view.paste_tags()
+    assert model.images[0].tags == ['cat', 'dog', 'bird']
+    assert len(model.undo_stack) == 1
+    assert model.undo_stack[-1].action_name == 'Add Tags'
+
+    # An empty clipboard adds nothing (no empty tag, no undo entry).
+    clipboard.setText('')
+    view.paste_tags()
+    assert model.images[0].tags == ['cat', 'dog', 'bird']
+    assert len(model.undo_stack) == 1
+
+
+# --- Auto-Captioner run start / finish ------------------------------------------
+
+def test_generate_captions_with_no_selection_starts_nothing(main_window):
+    # Regression (B-W1): nothing is selected, so there is nothing to
+    # caption — the run is not started (loading the model for an empty run
+    # would be wasted work, and the captioning state would describe an
+    # operation that does nothing).
+    auto = main_window.auto_captioner
+    auto.generate_captions()
+    assert auto.is_captioning is False
+    assert auto.captioning_thread is None
+
+
+def test_generate_captions_resolves_images_before_the_confirmation_dialog(
+        load_window_images, monkeypatch, tmp_path):
+    # Regression (B-W2): the selected images are resolved as stable Image
+    # objects BEFORE the multi-image confirmation dialog's nested event loop —
+    # where an in-flight refresh can shift the rows. The thread captures the
+    # selection's paths from those objects, so a row shift while the dialog is
+    # open cannot make the run read the wrong image. (Resolving after the
+    # shift would read `None` for the out-of-range stale index and crash —
+    # the fake thread below mirrors the real one's `[image.path ...]` capture,
+    # so it would raise on `None`.)
+    import sys
+
+    import widgets.auto_captioner as ac_module
+    from models.image_list_model import RefreshResult
+
+    directory = tmp_path / 'images'
+    window = load_window_images(
+        lambda d: [make_image(d / 'a.png'), make_image(d / 'b.png'),
+                   make_image(d / 'c.png')])
+    model = window.image_list_model
+    auto = window.auto_captioner
+    b_path = directory / 'b.png'
+
+    # Select a.png (row 0) and c.png (row 2): two images, so the multi-image
+    # confirmation dialog opens.
+    selection_model = window.image_list_selection_model
+    proxy = model.proxy_image_list_model
+    selection_model.select(proxy.index(0, 0),
+                           QItemSelectionModel.SelectionFlag.ClearAndSelect)
+    selection_model.select(proxy.index(2, 0),
+                           QItemSelectionModel.SelectionFlag.Select)
+
+    created = []
+
+    class _FakeSignal:
+        def connect(self, slot):
+            pass
+
+    class _FakeThread:
+        # Mirrors the real thread's capture: paths from the Image objects the
+        # caller resolved.
+        def __init__(self, parent, image_list_model, selected_images,
+                     caption_settings, tag_separator, models_directory_path):
+            self.image_paths = [image.path for image in selected_images]
+            created.append(self)
+
+        def start(self):
+            pass
+
+        text_outputted = _FakeSignal()
+        clear_console_text_edit_requested = _FakeSignal()
+        caption_generated = _FakeSignal()
+        progress_bar_update_requested = _FakeSignal()
+        finished = _FakeSignal()
+
+    class _FakeCheckBox:
+        def isChecked(self):
+            return False
+
+    class _FakeDialog:
+        def __init__(self, count):
+            self.count = count
+            self.show_alert_check_box = _FakeCheckBox()
+
+        def exec(self):
+            # An in-flight refresh lands in the nested event loop: b.png is
+            # deleted, so the list is [a, c] and the stale row-2 index for
+            # c.png is now out of range.
+            model.apply_refresh_result(
+                RefreshResult(directory, [], {b_path}, {}))
+            return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(ac_module, 'CaptioningThread', _FakeThread)
+    monkeypatch.setattr(ac_module, 'CaptionMultipleImagesDialog', _FakeDialog)
+
+    saved_stdout, saved_stderr = sys.stdout, sys.stderr
+    try:
+        auto.generate_captions()
+    finally:
+        sys.stdout, sys.stderr = saved_stdout, saved_stderr
+
+    # The run's paths are the original selection's (a.png, c.png), despite
+    # the row shift during the dialog.
+    assert len(created) == 1
+    assert created[0].image_paths == [
+        model.images[0].path, model.images[1].path]
+
+
+def test_thread_finished_resets_a_stale_replace_last_block_flag(main_window):
+    # Regression (B-W5): a run's last console message may be a bare
+    # cursor-up ('\x1b[A'), which leaves the replace-last-block flag set;
+    # the thread's finish resets it so a later unrelated message appends
+    # instead of deleting the previous run's last block.
+    auto = main_window.auto_captioner
+    auto.update_console_text_edit('\x1b[A')
+    assert auto.replace_last_console_text_edit_block is True
+    auto._on_captioning_thread_finished()
+    assert auto.replace_last_console_text_edit_block is False
+
+
+# --- Find Duplicates: "Open in image list" selection ---------------------------
+
+def test_select_image_paths_selects_every_match(load_window_images):
+    # The Find Duplicates dialog's "Open in image list" selects the group's
+    # images (driving the multi-image grid preview and the grouped tag
+    # view). Every match must end up selected — the batch selection must not
+    # be collapsed by making the first match the current image.
+    window = load_window_images(
+        lambda d: [make_image(d / 'a.png'), make_image(d / 'b.png'),
+                   make_image(d / 'c.png')])
+    model = window.image_list_model
+    # The load leaves row 0 current; select rows 0 and 2, so the first match
+    # (row 0) IS the current row (the same-current-index case).
+    window.select_image_paths([model.images[0].path,
+                               model.images[2].path])
+    selection_model = window.image_list_selection_model
+    assert [index.row() for index in selection_model.selectedRows()] == [0, 2]
+    proxy = model.proxy_image_list_model
+    assert selection_model.currentIndex() == proxy.index(0, 0)
+
+
+def test_select_image_paths_makes_the_first_match_current(load_window_images):
+    # When the first match is NOT the current image, it becomes the current
+    # image (the central view switches to the image viewer) — and the whole
+    # selection still survives.
+    window = load_window_images(
+        lambda d: [make_image(d / 'a.png'), make_image(d / 'b.png'),
+                   make_image(d / 'c.png')])
+    model = window.image_list_model
+    # Current is row 0 (from the load); select rows 1 and 2, so the first
+    # match (row 1) is a different row than the current one.
+    window.select_image_paths([model.images[1].path,
+                               model.images[2].path])
+    selection_model = window.image_list_selection_model
+    assert [index.row() for index in selection_model.selectedRows()] == [1, 2]
+    proxy = model.proxy_image_list_model
+    assert selection_model.currentIndex() == proxy.index(1, 0)

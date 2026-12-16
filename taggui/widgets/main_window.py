@@ -2,11 +2,12 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import (QEventLoop, QItemSelectionModel, QKeyCombination,
-                            QModelIndex, QObject, QPoint, QRunnable, QUrl, Qt,
-                            QThreadPool, Signal, Slot, QTimer)
-from PySide6.QtGui import (QAction, QCloseEvent, QDesktopServices, QIcon, QFont,
-                           QKeySequence, QPixmap, QShortcut)
+from PySide6.QtCore import (QEventLoop, QItemSelection, QItemSelectionModel,
+                            QKeyCombination, QModelIndex, QObject, QPoint,
+                            QRunnable, QUrl, Qt, QThreadPool, Signal, Slot,
+                            QTimer)
+from PySide6.QtGui import (QAction, QCloseEvent, QDesktopServices, QIcon,
+                           QFont, QKeySequence, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QFileDialog,
                                QLabel, QMainWindow, QMenu, QMessageBox,
                                QStackedWidget, QVBoxLayout, QWidget)
@@ -946,6 +947,7 @@ class MainWindow(QMainWindow):
         selection_model.clearSelection()
         selected_count = 0
         first_index = None
+        selection = QItemSelection()
         for row in range(proxy_model.rowCount()):
             proxy_index = proxy_model.index(row, 0)
             source_index = proxy_model.mapToSource(proxy_index)
@@ -953,15 +955,25 @@ class MainWindow(QMainWindow):
                                                 Qt.ItemDataRole.UserRole)
                      if source_index.isValid() else None)
             if image is not None and image.path in selected_paths:
-                selection_model.select(
-                    proxy_index, QItemSelectionModel.SelectionFlag.Select)
+                selection.select(proxy_index, proxy_index)
                 selected_count += 1
                 if first_index is None:
                     first_index = proxy_index
         if first_index is not None:
-            # Selecting the first match makes it the current image (and
-            # switches the central view to the image viewer).
+            # Make the first match the current image (and switch the central
+            # view to the image viewer). This must run BEFORE the batch
+            # selection: `set_current_image_index` applies ClearAndSelect (it
+            # is the "select only this image" move, see its `selectionCommand`
+            # override), which would wipe a selection applied before it.
             self.image_list.list_view.set_current_image_index(first_index)
+        if selected_count:
+            # One selection change instead of one per match: every separate
+            # `select()` re-renders the multi-image grid (a full composite
+            # rebuild), so selecting N images one by one would cost N
+            # rebuilds instead of ~2. Applied after the current-image move, on
+            # top of its ClearAndSelect, so the whole selection survives.
+            selection_model.select(
+                selection, QItemSelectionModel.SelectionFlag.Select)
         if selected_count != len(selected_paths):
             # Some of the paths are not in the (filtered) image list any
             # more (e.g. the directory reloaded in between).

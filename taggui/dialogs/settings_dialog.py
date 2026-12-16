@@ -11,7 +11,7 @@ from models.image_storage import (clear_database, get_database_path,
 from utils.settings import DEFAULT_SETTINGS, get_settings
 from utils.settings_widgets import (SettingsBigCheckBox, SettingsLineEdit,
                                     SettingsSpinBox)
-from utils.thumbnail_cache import clear_cache, get_cache_size_bytes
+from utils.thumbnail_cache import clear_cache, has_cache_files
 from utils.utils import get_confirmation_dialog_reply, pluralize
 
 
@@ -380,8 +380,12 @@ class SettingsDialog(QDialog):
         self.warning_label.show()
 
     def disable_insert_space_after_tag_separator_check_box(self):
+        # Only disabled, not unchecked: the setting still applies to a '\n'
+        # separator (`get_tag_separator` appends the space to any
+        # separator), and a programmatic `setChecked` would persist the
+        # change — merely opening the dialog with a '\n' separator must not
+        # rewrite the user's stored setting.
         self.insert_space_after_tag_separator_check_box.setEnabled(False)
-        self.insert_space_after_tag_separator_check_box.setChecked(False)
 
     @Slot(str)
     def handle_tag_separator_change(self, tag_separator: str):
@@ -627,7 +631,10 @@ class SettingsDialog(QDialog):
         cache files are touched, and the running image list keeps the
         thumbnails it has already displayed.
         """
-        if get_cache_size_bytes() == 0:
+        # `has_cache_files`, not the total size: the size sweep stats every
+        # cache file on the GUI thread (tens of ms on a large cache), and
+        # the confirmation only needs to know whether there is anything.
+        if not has_cache_files():
             QMessageBox.information(
                 self, 'Clear Thumbnail Cache', 'The thumbnail cache is empty.')
             return

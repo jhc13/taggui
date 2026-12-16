@@ -58,8 +58,12 @@ class AllTagsList(QListView):
                         .currentText())
         if click_action == ClickAction.ADD_TO_SELECTED:
             index = self.indexAt(event.pos())
-            tag = index.data(Qt.ItemDataRole.EditRole)
-            self.tag_addition_requested.emit(tag)
+            # A click below the last row (an invalid index — e.g. the
+            # filtered list is shorter than the viewport) has no tag to add;
+            # emitting None would crash the add path downstream.
+            if index.isValid():
+                tag = index.data(Qt.ItemDataRole.EditRole)
+                self.tag_addition_requested.emit(tag)
         super().mousePressEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent):

@@ -25,12 +25,6 @@ def suppress_warnings():
     # It is applied in the captioning worker subprocess instead (see
     # `auto_captioning/model_worker.py`), only when a transformers-based model
     # actually loads `transformers`.
-    try:
-        import auto_gptq
-        auto_gptq_logger = logging.getLogger(auto_gptq.modeling._base.__name__)
-        auto_gptq_logger.setLevel(logging.ERROR)
-    except ImportError:
-        pass
 
 
 def run_gui():

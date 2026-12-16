@@ -21,6 +21,12 @@ to the binary, and the archives' internal root folders vary — with an
 re-running the installer a no-op.
 """
 
+# The installer must import this module on any Python the user might have
+# (its own version gate reports too-old interpreters), so every annotation
+# stays unevaluated: `X | None` syntax raises TypeError at definition time
+# before Python 3.10.
+from __future__ import annotations
+
 import hashlib
 import http.client
 import json
@@ -36,6 +42,7 @@ import urllib.request
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
+from typing import Optional
 
 REPO_ROOT = Path(__file__).resolve().parent
 PIN_PATH = REPO_ROOT / 'llama_cpp_pin.json'
@@ -66,7 +73,10 @@ MACOS_VARIANT = 'metal'
 
 #: A download progress callback: (asset name, bytes done, bytes total or
 #: None when the server sent no Content-Length).
-ProgressCallback = Callable[[str, int, int | None], None]
+# `Optional[int]` and not `int | None`: this alias is evaluated at import
+# time, and the installer must import the module before Python 3.10 (see
+# the `__future__` import above).
+ProgressCallback = Callable[[str, int, Optional[int]], None]
 
 #: Regexes for one variant's assets on one platform, in extraction
 #: order (the model archive first, the CUDA runtime archive second). The
@@ -399,13 +409,19 @@ def extract_archive(archive: Path, destination: Path) -> None:
     between archives (verified: the b13171 Linux CUDA build extracts
     under `llama-b13171/`, the CUDA runtime archive under its own full
     name), and the runtime libraries must sit next to the binary — so
-    each archive is extracted into a fresh temp folder, a lone root
+    each archive is extracted into a fresh staging folder, a lone root
     folder is flattened away, and the contents are merged into the
     destination. `find_binary_in` still searches recursively, for
     layouts that do not fit this.
+
+    The staging folder sits next to the destination, not in the system
+    temp dir: the CUDA archives are several hundred MiB, and staging on
+    the same file system turns every merge step into a rename instead of
+    a full copy.
     """
     destination.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix='llama-extract-'))
+    staging = Path(tempfile.mkdtemp(prefix='.llama-extract-',
+                                    dir=str(destination.parent)))
     try:
         if zipfile.is_zipfile(archive):
             with zipfile.ZipFile(archive) as zip_handle:

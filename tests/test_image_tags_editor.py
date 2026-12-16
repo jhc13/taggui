@@ -338,6 +338,33 @@ def test_load_image_tags_in_group_mode_only_remaps_current(load_window_images):
     assert editor.image_tag_list_model.stringList() == []
 
 
+def test_an_invalid_current_index_empties_the_pane(load_window_images):
+    # Regression (B4): when the current index is invalid (the model reset
+    # while a directory is loading, or the filter hiding everything on a
+    # group-mode exit), the pane must be emptied: the previous image's tags
+    # and description must not linger — edits there would be misdirected
+    # (no image to write them to) or silently dropped.
+    window = _load_two_images(load_window_images)
+    model = window.image_list_model
+    editor = window.image_tags_editor
+    proxy = window.proxy_image_list_model
+
+    tags = ['cat', 'dog']
+    model.update_image_tags(model.index(0, 0), tags)
+    model.update_image_description(model.index(0, 0), 'a description')
+    editor.load_image_tags(proxy.index(0, 0))
+    assert editor.image_tag_list_model.stringList() == tags
+    assert editor.description_editor.toPlainText() == 'a description'
+
+    # An out-of-range proxy row maps to an invalid source index: the image
+    # is None, the stale index is dropped, and the pane is emptied.
+    editor.load_image_tags(proxy.index(99, 0))
+    assert editor.image is None
+    assert editor.image_index is None
+    assert editor.image_tag_list_model.stringList() == []
+    assert editor.description_editor.toPlainText() == ''
+
+
 def test_filter_mode_auto_sets_scope_button(main_window):
     editor = main_window.image_tags_editor
     editor._on_filter_mode_changed('differences')

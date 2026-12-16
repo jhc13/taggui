@@ -27,7 +27,9 @@ widget and signal wiring around it.
 """
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, Qt
+from PySide6.QtCore import (QEvent, QItemSelectionModel, QPoint, QPointF,
+                            Qt)
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication, QAbstractItemView, QMessageBox
 
 import models.tag_counter_model as tag_counter_model_module
@@ -258,6 +260,34 @@ def test_add_to_selected_skips_existing_tags(load_window_images, qtbot):
                      .center())  # 'mid'
     assert emitted == ['mid']
     assert model.images[2].tags == ['alpha', 'zeta', 'mid']
+
+
+def test_add_to_selected_click_below_the_last_row_is_ignored(
+        load_window_images, qtbot):
+    # A click below the last row (an invalid index — e.g. the filtered
+    # list is shorter than the viewport) has no tag to add: emitting None
+    # would crash the add path downstream.
+    window = _load_standard_window(load_window_images)
+    editor = window.all_tags_editor
+    tag_view = editor.all_tags_list
+    model = window.image_list_model
+
+    _select_image_rows(window, [0])  # image 'a': ['zeta']
+    editor.click_action_combo_box.setCurrentText(ADD_TO_SELECTED)
+    # Filter the list down to one row ('mid'), then press below it.
+    editor.filter_line_edit.setText('mid')
+    QApplication.processEvents()
+    proxy = tag_view.model()
+    assert proxy.rowCount() == 1
+    last_rect = tag_view.visualRect(proxy.index(0, 0))
+    pos = QPoint(last_rect.x() + 5, last_rect.bottom() + 20)
+    event = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(pos),
+                        QPointF(tag_view.mapToGlobal(pos)),
+                        Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
+                        Qt.KeyboardModifier.NoModifier)
+    tag_view.mousePressEvent(event)
+
+    assert model.images[0].tags == ['zeta']
 
 
 # --- Delete key -------------------------------------------------------------------

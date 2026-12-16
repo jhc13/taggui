@@ -983,7 +983,14 @@ class ImageListView(QListView):
                          f'images?')
             if reply != QMessageBox.StandardButton.Yes:
                 return
-        tags = QApplication.clipboard().text().split(self.tag_separator)
+        # Sanitize the clipboard like the manual tag-add box does (strip,
+        # drop empties — an empty clipboard must not add an empty tag), and
+        # split on newlines as well: "Copy Tags" writes one caption per
+        # line, so pasting it back must yield the tags it was copied from.
+        tags = [tag.strip()
+                for line in QApplication.clipboard().text().split('\n')
+                for tag in line.split(self.tag_separator)
+                if tag.strip()]
         selected_image_indices = self.get_selected_image_indices()
         self.tags_paste_requested.emit(tags, selected_image_indices)
 

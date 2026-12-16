@@ -57,9 +57,10 @@ def _settings(position: CaptionPosition =
 
 class _FakeImageModel(QAbstractListModel):
     """Duck for `ImageListModel`: the thread calls
-    `data(index, Qt.ItemDataRole.UserRole)` and `path_to_row(path)`. A real
+    `data(index, Qt.ItemDataRole.UserRole)` and `path_to_row(path)`; the
+    selected images themselves are passed to the constructor. A real
     `QAbstractListModel` because PySide6 exposes no public `QModelIndex`
-    constructor — the thread's indices must come from a model's
+    constructor — the thread's per-image lookups go through a model's
     `index()`."""
 
     def __init__(self, images: list[Image]):
@@ -125,8 +126,7 @@ def _thread(images: list[Image], manager: _FakeManager,
     parent.model_manager = manager
     model = _FakeImageModel(images)
     thread = CaptioningThread(
-        parent, model,
-        [model.index(row, 0) for row in range(len(images))],
+        parent, model, images,
         settings or _settings(), ', ', Path('/models'))
     # Keep a Python reference to the C++ parent: dropping it would delete
     # the QObject (and with it the QThread's C++ object) mid-test.
@@ -426,8 +426,7 @@ class TestRowShiftsDuringTheRun:
         parent.model_manager = manager
         model = _FakeImageModel(images)
         thread = CaptioningThread(
-            parent, model,
-            [model.index(row, 0) for row in range(len(images))],
+            parent, model, images,
             _settings(), ', ', Path('/models'))
         thread._test_parent = parent
         return thread

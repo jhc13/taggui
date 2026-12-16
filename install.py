@@ -14,6 +14,12 @@ requirements, and an already-installed llama.cpp variant folder is a
 no-op. The launchers `install.sh` / `install.bat` are thin wrappers
 around this script; the manual steps in README.md still work unchanged.
 """
+# The version gate below must be reachable on the too-old interpreters it
+# catches: `X | None` annotations raise TypeError at definition time before
+# Python 3.10, which would crash the import before `check_python_version`
+# ever runs. Keep every annotation unevaluated.
+from __future__ import annotations
+
 import argparse
 import subprocess
 import sys
@@ -72,10 +78,19 @@ def install_requirements() -> None:
 
 
 def _llama_progress():
-    """A download progress callback that prints every ~16 MiB."""
-    reported = [0]
+    """A download progress callback that prints every ~16 MiB.
+
+    The offset resets when the asset changes: the installer downloads
+    several large archives in one run (the CUDA runtime alone is ~370
+    MiB), and one shared offset would leave every later asset silent
+    until nearly done — a multi-minute download that looks hung.
+    """
+    reported = [0, '']
 
     def progress(asset_name: str, done: int, total: int | None) -> None:
+        if asset_name != reported[1]:
+            reported[0] = 0
+            reported[1] = asset_name
         if total and done >= reported[0] + 16 * _MIB:
             reported[0] = done
             print(f'  {asset_name}: {done // _MIB} / {total // _MIB} MiB',
@@ -117,7 +132,10 @@ def main(argv: list[str] | None = None) -> int:
                 variant=args.variant, allow_unverified=args.allow_unverified,
                 progress_callback=_llama_progress())
             done.append(f'llama.cpp binaries ready in {destination}')
-    except RuntimeError as error:
+    except (RuntimeError, OSError) as error:
+        # OSError: the filesystem steps (venv creation, extraction, the
+        # marker) can fail on permissions, a full disk or an unwritable
+        # install folder — an actionable message, not a traceback.
         print(f'\nInstall failed: {error}', file=sys.stderr)
         return 1
     print('\nSummary:')

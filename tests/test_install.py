@@ -154,3 +154,49 @@ def test_llama_failure_fails_the_install(stubbed, monkeypatch, capsys):
     monkeypatch.setattr(llama_runtime, 'install_binaries', failing)
     assert install.main([]) == 1
     assert 'Install failed' in capsys.readouterr().err
+
+
+def test_llama_progress_resets_the_offset_per_asset(capsys):
+    # Regression (B1): the installer downloads several large archives in one
+    # run (the CUDA runtime alone is ~370 MiB); one shared offset would leave
+    # every later asset silent until nearly done — a multi-minute download
+    # that looks hung. The offset resets when the asset changes, so each
+    # asset reports from its own start.
+    progress = install._llama_progress()
+    asset_a = 'cuda-runtime.tar.gz'
+    asset_b = 'model.tar.gz'
+    for done in (16, 32, 48):  # asset A climbs to 48 MiB
+        progress(asset_a, done * install._MIB, 100 * install._MIB)
+    # Asset B at 16 MiB reports from its own start (not silent until ~64).
+    progress(asset_b, 16 * install._MIB, 100 * install._MIB)
+    out = capsys.readouterr().out
+    assert f'{asset_b}: 16 / 100 MiB' in out
+
+
+def test_oserror_from_the_filesystem_fails_the_install(stubbed, monkeypatch,
+                                                       capsys):
+    # Regression (B2-catch): the filesystem steps (venv creation,
+    # extraction, the marker) can fail on permissions, a full disk or an
+    # unwritable install folder — an actionable message, not a traceback.
+    def failing(variant=None, allow_unverified=False, progress_callback=None):
+        raise OSError('Disk quota exceeded')
+    monkeypatch.setattr(llama_runtime, 'install_binaries', failing)
+    assert install.main([]) == 1
+    assert 'Install failed' in capsys.readouterr().err
+
+
+def test_the_version_gate_is_reachable_on_old_pythons():
+    # Regression (B3): `X | None` annotations raise TypeError at definition
+    # time before Python 3.10, which would crash the module import before
+    # `check_python_version` ever runs — the gate must be reachable on the
+    # interpreters it catches. Both scripts defer every annotation.
+    import inspect
+    for module in (install, llama_runtime):
+        assert 'from __future__ import annotations' in inspect.getsource(
+            module)
+    # The deferred form: annotations are unevaluated strings.
+    assert all(isinstance(annotation, str)
+               for annotation in install.main.__annotations__.values())
+    # A module-level alias is NOT deferred by the future import (it is
+    # evaluated at import time), so it must use `Optional`, not `|`.
+    assert 'Optional[' in inspect.getsource(llama_runtime)

@@ -21,10 +21,12 @@ Batch saves run on the model's single-threaded save pool; the tests wait
 for them through `_wait_for_saves` before asserting on the database.
 """
 import os
+import re
 import sqlite3
 from pathlib import Path
 
 import pytest
+from PIL import Image as PilImage
 from PySide6.QtCore import QItemSelectionModel, QModelIndex, Qt
 from PySide6.QtGui import QIcon
 
@@ -463,6 +465,43 @@ class TestBatchOperations:
         assert not model.undo_stack
         assert model.images[0].tags == ['delta', 'alpha', 'charlie']
 
+    def test_find_and_replace_no_match_pushes_no_undo_entry(
+            self, image_list_model, load_images, qtbot):
+        # Nothing matches: no undo entry is pushed for the no-op (the
+        # same as `rename_tags` / `delete_tags` do).
+        model = load_images(_standard_directory)
+        model.find_and_replace('zzz-no-match', 'X', Scope.ALL_IMAGES, False)
+        assert not model.undo_stack
+        assert model.images[0].tags == ['delta', 'alpha', 'charlie']
+
+    def test_find_and_replace_drops_emptied_tags(self, image_list_model,
+                                                 load_images, qtbot, db):
+        # A replacement that empties a tag leaves no dangling separator:
+        # the in-memory tags round-trip to what the caption file reads
+        # back (every other load path strips empty tags).
+        model = load_images(_standard_directory)
+        model.find_and_replace('alpha', '', Scope.ALL_IMAGES, False)
+        _wait_for_saves(model, qtbot)
+        assert [image.tags for image in model.images] == [
+            ['delta', 'charlie'], ['bravo'], []]
+        _assert_saved(model, db)
+
+    def test_find_and_replace_invalid_regex_replacement_raises_before_any_change(
+            self, image_list_model, load_images, qtbot):
+        # The replacements are computed before any state changes: an
+        # invalid `re.sub` replacement template (a group reference the
+        # pattern has no) raises before the undo entry is pushed and the
+        # batch sync is entered, so nothing is half-applied and the batch
+        # depth is not stuck (a stuck depth defers every later duplicate
+        # refresh forever).
+        model = load_images(_standard_directory)
+        with pytest.raises(re.error):
+            model.find_and_replace(r'alpha', r'\2', Scope.ALL_IMAGES, True)
+        assert not model.undo_stack
+        assert model._batch_depth == 0
+        assert [image.tags for image in model.images] == [
+            ['delta', 'alpha', 'charlie'], ['bravo', 'alpha'], ['alpha']]
+
     def test_find_and_replace_descriptions(self, image_list_model, load_images,
                                            qtbot, db):
         model = load_images(_standard_directory)
@@ -498,6 +537,17 @@ class TestBatchOperations:
         _wait_for_saves(model, qtbot)
         assert model.images[0].tags == ['zeta', 'alpha', 'mid']
 
+    def test_sort_tags_alphabetically_no_change_discards_its_undo_entry(
+            self, image_list_model, load_images, qtbot):
+        # Nothing was sorted (the tags are already in order): the undo
+        # entry is discarded — no dead entry for a no-op.
+        model = load_images(
+            lambda d: _seed(d, 'a.png', ['alpha', 'beta']))
+        model.sort_tags_alphabetically(False)
+        _wait_for_saves(model, qtbot)
+        assert model.images[0].tags == ['alpha', 'beta']
+        assert not model.undo_stack
+
     def test_sort_tags_by_frequency(self, image_list_model, load_images,
                                     qtbot):
         from collections import Counter
@@ -513,6 +563,19 @@ class TestBatchOperations:
         assert model.images[0].tags == ['alpha', 'delta', 'charlie']
         assert model.images[1].tags == ['alpha', 'bravo']
 
+    def test_sort_tags_by_frequency_no_change_discards_its_undo_entry(
+            self, image_list_model, load_images, qtbot):
+        # All tags share one count: the stable sort changes nothing, so
+        # the undo entry is discarded (no dead entry for a no-op).
+        from collections import Counter
+        model = load_images(
+            lambda d: _seed(d, 'a.png', ['alpha', 'beta']))
+        counter = Counter({'alpha': 1, 'beta': 1})
+        model.sort_tags_by_frequency(counter, False)
+        _wait_for_saves(model, qtbot)
+        assert model.images[0].tags == ['alpha', 'beta']
+        assert not model.undo_stack
+
     def test_reverse_tags_order(self, image_list_model, load_images, qtbot):
         model = load_images(_standard_directory)
         model.reverse_tags_order(False)
@@ -523,6 +586,16 @@ class TestBatchOperations:
         _wait_for_saves(model, qtbot)
         assert [image.tags for image in model.images] == [
             ['charlie', 'delta', 'alpha'], ['alpha', 'bravo'], ['alpha']]
+
+    def test_reverse_tags_order_palindrome_discards_its_undo_entry(
+            self, image_list_model, load_images, qtbot):
+        # Reversing palindromic tags changes nothing, so the undo entry
+        # is discarded (no dead entry for a no-op).
+        model = load_images(lambda d: _seed(d, 'a.png', ['ab', 'ab']))
+        model.reverse_tags_order(False)
+        _wait_for_saves(model, qtbot)
+        assert model.images[0].tags == ['ab', 'ab']
+        assert not model.undo_stack
 
     def test_shuffle_tags(self, image_list_model, load_images, qtbot,
                           monkeypatch):
@@ -539,6 +612,19 @@ class TestBatchOperations:
         assert [image.tags for image in model.images] == [
             ['charlie', 'delta', 'alpha'], ['alpha', 'bravo'], ['alpha']]
 
+    def test_shuffle_tags_no_change_discards_its_undo_entry(
+            self, image_list_model, load_images, qtbot, monkeypatch):
+        # A shuffle that changes nothing (here: a no-op shuffle) discards
+        # the undo entry — no dead entry for a no-op.
+        monkeypatch.setattr(image_list_model_module.random, 'shuffle',
+                            lambda tags: None)
+        model = load_images(
+            lambda d: _seed(d, 'a.png', ['alpha', 'beta']))
+        model.shuffle_tags(False)
+        _wait_for_saves(model, qtbot)
+        assert model.images[0].tags == ['alpha', 'beta']
+        assert not model.undo_stack
+
     def test_move_tags_to_front(self, image_list_model, load_images, qtbot,
                                 db):
         def populate(directory):
@@ -554,6 +640,30 @@ class TestBatchOperations:
             ['alpha'],
             ['alpha', 'alpha', 'x', 'y']]
         _assert_saved(model, db)
+
+    def test_move_tags_to_front_no_match_discards_its_undo_entry(
+            self, image_list_model, load_images, qtbot):
+        # No image has the tag: nothing moved, so the undo entry is
+        # discarded (no dead entry for a no-op).
+        model = load_images(_standard_directory)
+        model.move_tags_to_front(['zzz'])
+        _wait_for_saves(model, qtbot)
+        assert model.images[0].tags == ['delta', 'alpha', 'charlie']
+        assert not model.undo_stack
+
+    def test_move_tags_to_front_empty_entries_never_move(
+            self, image_list_model, load_images, qtbot):
+        # Empty entries would duplicate an image's existing empty tag (the
+        # Batch Reorder dialog's split keeps them for text like ",,"), so
+        # they are filtered out — an all-empty list is a plain no-op with
+        # no undo entry.
+        model = load_images(lambda d: _seed(d, 'a.png', ['x', 'y']))
+        model.move_tags_to_front([''])
+        _wait_for_saves(model, qtbot)
+        assert model.images[0].tags == ['x', 'y']
+        assert not model.undo_stack
+        model.move_tags_to_front([])
+        assert not model.undo_stack
 
     def test_remove_duplicate_tags(self, image_list_model, load_images,
                                    qtbot):
@@ -718,8 +828,23 @@ class TestBatchOperations:
         model = load_images(_standard_directory)
         model.rename_tags([r'alpha|bravo'], 'X', Scope.ALL_IMAGES, True)
         _wait_for_saves(model, qtbot)
+        # Both tags become 'X'; the duplicates collapse into one (an image
+        # never stores the same tag twice — see `rename_tag_in_images`).
         assert [image.tags for image in model.images] == [
-            ['delta', 'X', 'charlie'], ['X', 'X'], ['X']]
+            ['delta', 'X', 'charlie'], ['X'], ['X']]
+
+    def test_rename_tags_collapses_the_rename_target(self, image_list_model,
+                                                    load_images, qtbot, db):
+        # Renaming a tag the image already has must not duplicate it: the
+        # image ends up with the tag once, not twice (a duplicate inflates
+        # the token count and the tag counter, and persists to the caption
+        # file verbatim).
+        model = load_images(_standard_directory)
+        model.rename_tags(['bravo'], 'alpha', Scope.ALL_IMAGES, False)
+        _wait_for_saves(model, qtbot)
+        assert [image.tags for image in model.images] == [
+            ['delta', 'alpha', 'charlie'], ['alpha'], ['alpha']]
+        _assert_saved(model, db)
 
     def test_rename_tags_noop_discards_its_undo_entry(self, image_list_model,
                                                       load_images, qtbot):
@@ -1044,6 +1169,38 @@ class TestRefresh:
         assert model.images[1].tags == ['gamma', 'delta']
         assert model.images[1].description == 'new desc'
 
+    def test_the_path_to_row_map_is_rebuilt_only_on_structure_change(
+            self, make_image_list_model, load_model, tmp_path):
+        # Regression (M-O2): updates alone do not shift rows, so the
+        # path -> row map is only rebuilt when rows were added or removed —
+        # rebuilding it on every refresh was an O(n) pass over the whole
+        # list (the F5 refresh runs this constantly on big directories).
+        model = make_image_list_model(backend='text')
+        model = load_model(model, _standard_directory)
+        directory = tmp_path / 'images'
+        map_before = model._path_to_row
+
+        # A caption-only refresh: no rows added or removed.
+        b_path = directory / 'b.png'
+        caption = b_path.with_suffix('.txt')
+        caption.write_text('gamma, delta\n\nnew desc')
+        stat = caption.stat()
+        model.apply_refresh_result(RefreshResult(
+            directory, [], {},
+            {b_path: {'caption': (None, stat.st_mtime_ns,
+                                  ['gamma', 'delta'], 'new desc')}}))
+        # The map is kept as it is (the same object) and still correct.
+        assert model._path_to_row is map_before
+        assert model._path_to_row[b_path] == 1
+
+        # An addition rebuilds it (a new object) with the new row.
+        new_path = make_image(directory / 'd.png')
+        new_image = Image(new_path, (64, 48))
+        model.apply_refresh_result(
+            RefreshResult(directory, [new_image], set(), {}))
+        assert model._path_to_row is not map_before
+        assert model._path_to_row[new_path] == 3
+
     def test_apply_refresh_result_caption_update_clears_history(
             self, make_image_list_model, load_model, tmp_path):
         # Regression (m6): a caption-only refresh (text-file mode) replaced
@@ -1300,9 +1457,45 @@ class TestModuleHelpers:
     def test_get_file_paths_empty(self, tmp_path):
         assert get_file_paths(tmp_path) == set()
 
+    def test_get_file_paths_does_not_recurse_through_a_symlink_cycle(
+            self, tmp_path):
+        # Regression (M-4): a symlinked directory pointing back at an
+        # already-visited directory is not followed again — the old
+        # recursive implementation would recurse forever (RecursionError)
+        # and the directory load would come up empty. Each real file is
+        # still found exactly once.
+        (tmp_path / 'sub').mkdir()
+        (tmp_path / 'a.txt').write_text('a')
+        (tmp_path / 'sub' / 'b.txt').write_text('b')
+        (tmp_path / 'sub' / 'loop').symlink_to(tmp_path)
+        paths = get_file_paths(tmp_path)
+        assert paths == {tmp_path / 'a.txt', tmp_path / 'sub' / 'b.txt'}
+
     def test_get_image_dimensions(self, tmp_path):
         path = make_image(tmp_path / 'a.png', size=(33, 17))
         assert get_image_dimensions(path) == (33, 17)
+
+    def test_get_image_dimensions_applies_exif_orientation_once(
+            self, tmp_path):
+        # A JPEG stored at 33x17 with Exif orientation 6 (rotate 90 CW to
+        # display): the dimensions are the stored ones swapped exactly
+        # once. imagesize is asked not to rotate itself (its own rotation
+        # would double-apply with the exifread swap below and report the
+        # raw stored dimensions); orientation 1 is not swapped.
+        exif = PilImage.Exif()
+        exif[0x0112] = 6  # Orientation: rotate 90 CW
+        oriented = tmp_path / 'oriented.jpg'
+        PilImage.frombytes('RGB', (33, 17),
+                           os.urandom(33 * 17 * 3)).save(
+            oriented, format='JPEG', exif=exif.tobytes())
+        assert get_image_dimensions(oriented) == (17, 33)
+
+        exif[0x0112] = 1  # Orientation: normal
+        plain = tmp_path / 'plain.jpg'
+        PilImage.frombytes('RGB', (33, 17),
+                           os.urandom(33 * 17 * 3)).save(
+            plain, format='JPEG', exif=exif.tobytes())
+        assert get_image_dimensions(plain) == (33, 17)
 
     def test_get_image_dimensions_undecodable_and_missing(self, tmp_path):
         bad = tmp_path / 'not_an_image.png'

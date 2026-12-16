@@ -151,6 +151,23 @@ def get_cache_size_bytes() -> int:
         return 0
 
 
+def has_cache_files() -> bool:
+    """True when the cache holds at least one finished thumbnail.
+
+    A cheap emptiness probe for callers that only need to know whether
+    there is anything to clear: the suffix check is a string comparison
+    and the scan stops at the first cache file, so it never stats a large
+    cache the way `get_cache_size_bytes` does (that sweep blocks the GUI
+    thread for as long as the stat loop takes).
+    """
+    cache_dir = get_thumbnail_cache_dir()
+    try:
+        return any(path.suffix == '.jpg' and path.is_file()
+                   for path in cache_dir.iterdir())
+    except OSError:
+        return False
+
+
 def clear_cache() -> int:
     """
     Delete all cached thumbnails (and any leftover temporary files).

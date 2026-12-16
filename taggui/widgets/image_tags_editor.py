@@ -719,6 +719,14 @@ class ImageTagsEditor(QDockWidget):
         # that no longer exists as the current image.
         if self.image is None:
             self.image_index = None
+            # Empty the pane: the previous image's tags and description must
+            # not linger when no image is current (e.g. the filter hides
+            # everything on a group-mode exit, which reloads with an invalid
+            # index), and edits there would be misdirected or silently
+            # dropped.
+            self.image_tag_list_model.setStringList([])
+            self.description_editor.setPlainText('')
+            self.count_tokens()
             return
         self.set_image_tags()
         self.set_image_description()

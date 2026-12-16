@@ -101,3 +101,21 @@ def test_the_llama_server_path_row_reloads_its_stored_value(
     settings.setValue('llama_server_path', '/stored/path')
     dialog = make_dialog()
     assert dialog.llama_server_path_line_edit.text() == '/stored/path'
+
+
+def test_the_insert_space_checkbox_stays_checked_when_disabled(
+        make_dialog, settings):
+    # Regression (D-B8): with a '\n' separator the insert-space checkbox
+    # is disabled but NOT unchecked — a programmatic `setChecked(False)`
+    # persists the change (SettingsBigCheckBox persists on stateChanged),
+    # so merely opening the dialog with a '\n' separator must not rewrite
+    # the user's stored setting (the setting still applies to a '\n'
+    # separator: `get_tag_separator` appends the space to any separator).
+    settings.setValue('tag_separator', '\n')
+    settings.setValue('insert_space_after_tag_separator', True)
+    dialog = make_dialog()
+    checkbox = dialog.insert_space_after_tag_separator_check_box
+    assert not checkbox.isEnabled()
+    assert checkbox.isChecked()
+    assert settings.value('insert_space_after_tag_separator',
+                          type=bool) is True

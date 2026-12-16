@@ -2,10 +2,11 @@ from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 
-from PySide6.QtCore import QModelIndex, QThread, Qt, Signal
+from PySide6.QtCore import QThread, Qt, Signal
 
 from models.image_list_model import ImageListModel
 from utils.enums import CaptionPosition
+from utils.image import Image
 from utils.settings import get_tag_separator
 
 
@@ -105,21 +106,21 @@ class CaptioningThread(QThread):
     progress_bar_update_requested = Signal(int)
 
     def __init__(self, parent, image_list_model: ImageListModel,
-                 selected_image_indices: list[QModelIndex],
+                 selected_images: list[Image],
                  caption_settings: dict, tag_separator: str,
                  models_directory_path: Path | None):
         super().__init__(parent)
         self.image_list_model = image_list_model
         # The selection's images, by path — captured here, on the GUI
-        # thread and before the run starts, while the indices are
-        # guaranteed fresh. The model list can shift while the run is in
-        # flight (the user's deletes, a "Sort by" re-sort, a refresh that
-        # re-applies the sort), and an index captured here would then read
-        # and write the wrong image — or no image at all: the thread
-        # re-resolves each image by path at iteration time.
-        self.image_paths = [
-            image_list_model.data(image_index, Qt.ItemDataRole.UserRole).path
-            for image_index in selected_image_indices]
+        # thread and before the run starts, from the Image objects the
+        # caller resolved while the selection was guaranteed fresh (it
+        # resolves them before any confirmation dialog's nested event loop,
+        # where an in-flight refresh could shift the rows and stale indices
+        # would read the wrong image — or no image at all). The model list
+        # can shift while the run is in flight (the user's deletes, a
+        # "Sort by" re-sort, a refresh that re-applies the sort): the
+        # thread re-resolves each image by path at iteration time.
+        self.image_paths = [image.path for image in selected_images]
         self.caption_settings = caption_settings
         self.tag_separator = tag_separator
         self.models_directory_path = models_directory_path

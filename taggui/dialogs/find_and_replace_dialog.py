@@ -1,8 +1,8 @@
 import re
 
 from PySide6.QtCore import Qt, Slot
-from PySide6.QtWidgets import (QDialog, QGridLayout, QLabel, QPushButton,
-                               QVBoxLayout)
+from PySide6.QtWidgets import (QDialog, QGridLayout, QLabel, QMessageBox,
+                               QPushButton, QVBoxLayout)
 
 from models.image_list_model import ImageListModel, Location, Scope
 from utils.settings import get_settings
@@ -146,7 +146,18 @@ class FindAndReplaceDialog(QDialog):
                 self.image_list_model.delete_tags(
                     [self.find_text_line_edit.text()], scope, use_regex)
         else:
-            self.image_list_model.find_and_replace(
-                self.find_text_line_edit.text(),
-                self.replace_text_line_edit.text(), scope, use_regex,
-                location)
+            try:
+                self.image_list_model.find_and_replace(
+                    self.find_text_line_edit.text(),
+                    self.replace_text_line_edit.text(), scope, use_regex,
+                    location)
+            except (re.error, IndexError, KeyError) as exception:
+                # In regex mode the replacement text is a `re.sub`
+                # replacement template: a group reference the find pattern
+                # does not have raises here. The model computes every
+                # replacement before changing anything, so the dataset is
+                # untouched.
+                QMessageBox.critical(
+                    self, 'Find and Replace',
+                    'The replacement text is not valid for the find '
+                    f'pattern in regex mode: {exception}')

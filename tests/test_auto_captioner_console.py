@@ -72,6 +72,23 @@ def test_first_output_reveals_the_console_and_its_grip(make_captioner_dock):
     assert dock.console_resize_grip.isVisibleTo(dock.console_box)
 
 
+def test_clear_console_resets_a_stale_replace_last_block_flag(make_captioner_dock):
+    # Regression (B-W5): a run's last console message may be a bare
+    # cursor-up ('\x1b[A'), which leaves the replace-last-block flag set;
+    # a cleared console has no last block to replace, so clearing resets the
+    # flag — a stale one cannot eat into the new run's output.
+    dock = make_captioner_dock()
+    dock.update_console_text_edit('Previous run output.')
+    dock.update_console_text_edit('\x1b[A')
+    assert dock.replace_last_console_text_edit_block is True
+    dock._clear_console_text_edit()
+    assert dock.console_text_edit.toPlainText() == ''
+    assert dock.replace_last_console_text_edit_block is False
+    # The next run's first message appends (it does not delete a block).
+    dock.update_console_text_edit('New run output.')
+    assert dock.console_text_edit.toPlainText() == 'New run output.'
+
+
 # --- Dragging ----------------------------------------------------------------
 
 def test_drag_down_grows_the_console_and_persists(make_captioner_dock, settings):

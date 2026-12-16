@@ -15,7 +15,7 @@ directory does not re-decode the originals (see
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, QSize, Qt, Signal
-from PySide6.QtGui import QImage, QImageReader
+from PySide6.QtGui import QImage, QImageIOHandler, QImageReader
 
 from utils.thumbnail_cache import (evict_to_limit, get_cache_path,
                                    load_cached_thumbnail, mark_thumbnail_used,
@@ -122,15 +122,34 @@ class ThumbnailGenerationTask(QRunnable):
             # then scaling it down.
             # The target is computed from the *stored* image size because
             # `QImageReader` scales the image before applying the Exif
-            # orientation transform.
-            image_reader.setScaledSize(QSize(
-                self.image_width,
-                int(self.image_width
-                    * stored_size.height() / stored_size.width())))
+            # orientation transform. When the orientation transposes the
+            # axes (a 90/270-degree rotation — the common rotated phone
+            # photo), the target's axes must follow the swapped aspect:
+            # with the unswapped target the dimension that becomes the
+            # thumbnail's width is decoded too small, and the
+            # `scaledToWidth` fixup below has to upscale it — a visibly
+            # blurrier thumbnail. `transformation()` reports the same
+            # orientation metadata `read()` applies (no extra decode); its
+            # Rotate90 bit is set exactly for the transposing orientations
+            # (5-8).
+            transposed = bool(
+                image_reader.transformation()
+                & QImageIOHandler.Transformations.TransformationRotate90)
+            if transposed:
+                image_reader.setScaledSize(QSize(
+                    int(self.image_width
+                        * stored_size.width() / stored_size.height()),
+                    self.image_width))
+            else:
+                image_reader.setScaledSize(QSize(
+                    self.image_width,
+                    int(self.image_width
+                        * stored_size.height() / stored_size.width())))
         image = image_reader.read()
-        # If the image was rotated by the Exif orientation transform, its
-        # width is not the requested width. Scale it to the requested
-        # width (a small re-scale that is cheap compared to a full decode).
+        # Safety net for the paths without a scaled target (the stored
+        # size could not be determined): scale the decoded image to the
+        # requested width (a re-scale that is cheap compared to a full
+        # decode).
         if not image.isNull() and image.width() != self.image_width:
             image = image.scaledToWidth(
                 self.image_width,
