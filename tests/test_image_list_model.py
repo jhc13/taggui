@@ -1471,6 +1471,26 @@ class TestModuleHelpers:
         paths = get_file_paths(tmp_path)
         assert paths == {tmp_path / 'a.txt', tmp_path / 'sub' / 'b.txt'}
 
+    def test_get_file_paths_loads_a_shared_symlink_target_once(
+            self, tmp_path):
+        # Two symlinks pointing at the same directory: the realpath-visited
+        # set follows only one of them, so the shared files are loaded
+        # exactly once (the old recursive implementation walked every link
+        # and loaded each file once per path — six entries here, not two).
+        # Which link the files arrive under depends on the iteration order,
+        # so the test pins the count and the real paths, not the literals.
+        shared = tmp_path / 'shared'
+        shared.mkdir()
+        (shared / 'a.txt').write_text('a')
+        (shared / 'b.txt').write_text('b')
+        (tmp_path / 'link1').symlink_to(shared)
+        (tmp_path / 'link2').symlink_to(shared)
+        paths = get_file_paths(tmp_path)
+        assert len(paths) == 2
+        assert {os.path.realpath(path) for path in paths} == {
+            os.path.realpath(shared / 'a.txt'),
+            os.path.realpath(shared / 'b.txt')}
+
     def test_get_image_dimensions(self, tmp_path):
         path = make_image(tmp_path / 'a.png', size=(33, 17))
         assert get_image_dimensions(path) == (33, 17)

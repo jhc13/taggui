@@ -49,10 +49,13 @@ DIRECTORY_LOAD_CHUNK_SIZE = 250
 def get_file_paths(directory_path: Path) -> set[Path]:
     """
     Recursively get all file paths in a directory, including those in
-    subdirectories. A symlinked directory that points back at an
-    already-visited directory is not followed again, so a symlink cycle
-    cannot recurse forever (the load would otherwise fail with a
-    RecursionError and come up empty).
+    subdirectories. Directories are tracked by their real path, so a
+    symlinked directory that resolves to an already-visited directory is
+    not followed again: a symlink cycle cannot recurse forever (the load
+    would otherwise fail with a RecursionError and come up empty), and
+    two symlinks pointing at the same directory load its files once
+    instead of once per link (the old recursive implementation walked
+    every link, loading the shared files once per path).
     """
     file_paths = set()
     visited: set[str] = set()
